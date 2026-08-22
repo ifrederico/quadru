@@ -1,0 +1,24 @@
+-- Operator suspension of inventory writes, per shop (docs/deployment.md,
+-- "Containing a bad inventory release").
+--
+-- The runbook's containment step was "UPDATE ShopSettings SET
+-- inventorySyncEnabled = false". It does not contain the path that matters: the
+-- durable RECONCILE_INVENTORY baseline job calls reconcileInventory with
+-- allowUnenabled, so it never reads that toggle, and every already-queued
+-- baseline kept writing stock while the operator believed writes had stopped.
+-- allowUnenabled is correct and must stay: the first baseline legitimately runs
+-- while the toggle is off, because confirming it is what unlocks it.
+--
+-- So the operator needs a fact of their own to write down. This column is it,
+-- and it is deliberately NOT the merchant's toggle: overwriting that toggle
+-- erases which shops the merchant had chosen to sync, leaving no way to restore
+-- the right set afterwards. Clearing this column restores the prior state
+-- exactly.
+--
+-- Nullable with no default, and NULL means RUNNING. That polarity is the
+-- opposite of the removed INVENTORY_SYNC_WRITES_ENABLED gate (to-do.md C0.1) on
+-- purpose: that gate was removed because a default-OFF deployment switch is a
+-- second, silent reason a merchant's sync can be broken. A column that must be
+-- explicitly SET to stop a write cannot fail that way, and every existing row
+-- reads as running with no backfill.
+ALTER TABLE "ShopSettings" ADD COLUMN "inventorySyncSuspendedAt" TIMESTAMP(3);

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "server.mjs!",
+    "app/root.tsx!",
+    "app/entry.server.tsx!",
+    "app/routes.ts!",
+    "app/routes/**/*.{ts,tsx}!",
+    "extensions/export-to-square/src/ActionExtension.jsx!",
+    "extensions/sidekick-tools/src/index.js!",
+    "scripts/**/*.{js,mjs,ts,sh}"
+  ],
+  "project": [
+    "server.mjs!",
+    "app/**/*.{ts,tsx}!",
+    "extensions/**/*.{js,jsx,ts,tsx}!",
+    "scripts/**/*.{js,mjs,ts}",
+    "tests/**/*.{ts,tsx}"
+  ],
+  "ignore": [
+    ".react-router/**",
+    "build/**",
+    "public/**",
+    "extensions/*/dist/**",
+    "extensions/*/shopify.d.ts",
+    "env.d.ts",
+    "app/globals.d.ts"
+  ]
+}

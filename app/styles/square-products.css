@@ -1,0 +1,20 @@
+/* Both rules are table-variant concerns, so they only apply at widths where
+   s-table renders as a table. On phones it renders as a stacked list, where
+   nowrap would clip SKUs and names instead of letting them wrap, and the 1%
+   width would squeeze the actions menu. 490px is Polaris's sm breakpoint. */
+@media (min-width: 490px) {
+  /* Preserve dense one-line rows. Wide content scrolls horizontally instead
+     of making individual product rows taller. */
+  #square-products-table s-table-header,
+  #square-products-table s-table-cell {
+    white-space: nowrap;
+  }
+
+  /* Only the icon-only actions column should shrink to its content. Price
+     keeps a normal column and uses the table's currency format for right
+     alignment. */
+  #square-actions-header,
+  s-table-cell[id^="square-actions-cell-"] {
+    width: 1%;
+  }
+}

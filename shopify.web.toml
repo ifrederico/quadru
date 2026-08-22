@@ -1,0 +1,11 @@
+name = "React Router"
+roles = ["frontend", "backend"]
+webhooks_path = "/webhooks/app/uninstalled"
+
+[commands]
+predev = "npx prisma generate"
+# Through scripts/prisma.sh, not `npx prisma` directly: the schema declares
+# directUrl, so a checkout whose .env predates that split would fail this
+# migrate step and never reach the dev server. The wrapper defaults
+# DIRECT_DATABASE_URL to DATABASE_URL.
+dev = "sh ./scripts/prisma.sh migrate deploy && npx react-router dev"

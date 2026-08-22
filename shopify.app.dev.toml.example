@@ -1,0 +1,68 @@
+# Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
+
+client_id = "YOUR_DEV_APP_CLIENT_ID"
+application_url = "https://shopify.dev/apps/default-app-home"
+embedded = true
+name = "Quadru Dev"
+
+[sidekick]
+extensions_summary = "Compare Shopify and Square catalogs, look up inventory and prices by SKU, and suggest SKUs from existing catalog patterns"
+
+[webhooks]
+api_version = "2026-07"
+
+  [[webhooks.subscriptions]]
+  topics = ["app/uninstalled"]
+  uri = "/webhooks/app/uninstalled"
+
+  [[webhooks.subscriptions]]
+  topics = ["app/scopes_update"]
+  uri = "/webhooks/app/scopes_update"
+
+  [[webhooks.subscriptions]]
+  topics = ["inventory_levels/update"]
+  uri = "/webhooks/inventory_levels/update"
+
+  # Declared because app/routes/webhooks.products.update.ts and
+  # webhooks.products.delete.ts exist and production subscribes to both. A dev
+  # app that receives fewer topics than production is not exercising what
+  # production runs.
+  [[webhooks.subscriptions]]
+  topics = ["products/update"]
+  uri = "/webhooks/products/update"
+
+  [[webhooks.subscriptions]]
+  topics = ["products/delete"]
+  uri = "/webhooks/products/delete"
+
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/customer_redact"
+  compliance_topics = ["customers/data_request", "customers/redact"]
+
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/shop_redact"
+  compliance_topics = ["shop/redact"]
+
+[access_scopes]
+# Square data comes via Square's own OAuth. Shopify products are read live;
+# write_products is for product creation only, which is explicit per-item
+# import: a Shopify product is created only when a merchant clicks Import to
+# Shopify on a Square item. read_locations/read_inventory/write_inventory back
+# the inventory sync mapping, the Review-and-sync reads, and the stock writes.
+#
+# read_orders backs the Shopify series on the Analytics page.
+# Shopify approves read_all_orders for each app. Production has approval.
+# Quadru Dev omits it and reads only the latest 60 days of orders.
+#
+# All other scopes match production.
+scopes = "read_products,write_products,read_inventory,write_inventory,read_locations,read_orders,read_gift_cards,write_gift_cards,write_gift_card_transactions"
+
+[auth]
+redirect_urls = [ "https://shopify.dev/apps/default-app-home/api/auth" ]
+
+[build]
+# include_config_on_deploy is deliberately absent: Shopify CLI 4.x removed the
+# field and strips it out of any config file it touches. Config is ALWAYS
+# deployed now, which is why `--config` is mandatory on every deploy — a bare
+# `shopify app deploy` releases whichever file the CLI currently defaults to.
+automatically_update_urls_on_dev = true

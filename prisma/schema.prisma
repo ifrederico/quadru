@@ -1,0 +1,1748 @@
+// Source-of-truth note:
+// Shopify owns Product, ProductVariant, Inventory. Square owns CatalogItem,
+// CatalogItemVariation, InventoryCount. This DB stores the Shopify session,
+// the Square OAuth connection, and — in later milestones — a cached copy of
+// the Square catalog plus its refresh logs.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Two connection strings on purpose. Production runs the app AND
+// `prisma migrate deploy` as the same role from the same .env
+// (scripts/deploy-production.sh sources it, then migrates), so anything set on
+// DATABASE_URL to bound the APP's queries — a statement_timeout carried in the
+// connection options — would also apply to migrations and could abort a long
+// index build half way through. `directUrl` is what migrations, introspection
+// and `prisma db push` use, so it stays clean and uninterruptible while
+// DATABASE_URL is free to carry those limits. Point it at the same database.
+//
+// Prisma itself offers no fallback: it fails with "Environment variable not
+// found" if DIRECT_DATABASE_URL is unset, which would break every environment
+// whose .env predates this split. So the fallback lives one level out, in
+// scripts/resolve-direct-database-url.sh, which every path that runs a prisma
+// migrate command goes through (scripts/prisma.sh for dev and the npm setup
+// scripts, scripts/deploy-production.sh for the host) and which defaults the
+// variable to DATABASE_URL. Setting it explicitly is what buys the no-timeout
+// guarantee; leaving it unset merely keeps the pre-split behaviour.
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_DATABASE_URL")
+}
+
+model Session {
+  id                  String    @id
+  shop                String
+  state               String
+  isOnline            Boolean   @default(false)
+  scope               String?
+  expires             DateTime?
+  accessToken         String
+  userId              BigInt?
+  firstName           String?
+  lastName            String?
+  email               String?
+  accountOwner        Boolean   @default(false)
+  locale              String?
+  collaborator        Boolean?  @default(false)
+  emailVerified       Boolean?  @default(false)
+  refreshToken        String?
+  refreshTokenExpires DateTime?
+}
+
+// Install-generation guard against delayed/retried teardown after a reinstall
+// (to-do.md V9.1). Shopify delivers shop/redact ~48h AFTER app/uninstalled, and
+// app/uninstalled itself may be retried. A merchant who uninstalls and quickly
+// reinstalls must NOT have their new installation's data wiped when the
+// delayed/retried delivery finally arrives. afterAuth (a fresh install or any
+// reinstall) stamps a live installation here (installedAt = now, generation
+// advanced) WITHOUT clearing uninstalledAt; teardown consults this row before
+// destroying anything and destroys UNLESS installedAt > uninstalledAt proves a
+// reinstall. See app/.server/teardown.server.ts for the exact comparison rule.
+model ShopInstallation {
+  shop String @id
+
+  // Advanced on every OAuth (re)authorization. A fresh install starts at 1; a
+  // reinstall (afterAuth running again after a prior uninstall) increments it.
+  // Kept for telemetry/debugging — the teardown guard keys off the timestamps,
+  // not this number.
+  generation Int @default(1)
+
+  // When the CURRENT installation authorized. afterAuth overwrites this on each
+  // (re)install. The uninstall guard compares it against the webhook's trigger
+  // time: an installation that began AFTER a delivery was triggered is newer
+  // than that delivery and must survive it.
+  installedAt DateTime @default(now())
+
+  // The most recent uninstall EVIDENCE for this shop — not merely the last
+  // teardown we performed. Written by every app/uninstalled delivery we
+  // observe: the event time when we tore down or skipped a timestamped stale
+  // retry, the receipt time when we preserved a headerless delivery we could
+  // not prove stale. Only ever moves forward. It deliberately survives
+  // afterAuth: a row is live when installedAt > uninstalledAt, and that
+  // ordering is the durable proof that a delayed shop/redact belongs to the
+  // prior generation. Because a skipped delivery still writes here, "live"
+  // can never mean "we simply never recorded the uninstall". Null means no
+  // uninstall delivery has ever reached us, so redact still fails toward the
+  // mandatory GDPR wipe.
+  uninstalledAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Last billing state Quadru confirmed through Shopify App Pricing. This row
+// makes customer notifications transition-based and idempotent. One activation
+// can send one trial alert and one monthly alert. A cancellation re-arms both.
+model ShopBillingState {
+  shop String @id
+
+  active      Boolean   @default(false)
+  planHandle  String?
+  trialEndsAt DateTime?
+
+  activationGeneration      Int      @default(0)
+  trialNotifiedGeneration   Int      @default(0)
+  monthlyNotifiedGeneration Int      @default(0)
+  lastConfirmedAt           DateTime
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model ShopSettings {
+  shop               String  @id
+  autoRefreshEnabled Boolean @default(true)
+  autoLinkEnabled    Boolean @default(true)
+
+  // The last analytics range the merchant applied. Home and Analytics share
+  // this preference. URL range parameters still take priority, so a copied
+  // report link always opens the exact requested range.
+  analyticsRangePreset     String    @default("last-30")
+  analyticsRangeStart      String?
+  analyticsRangeEnd        String?
+  analyticsRangeSelectedAt DateTime?
+
+  // Inventory sync mapping: which Square location feeds which Shopify
+  // location. Both must be set, and inventorySyncEnabled must be on, before
+  // anything reads or writes stock across platforms.
+  squareSyncLocationId     String?
+  shopifyLocationGid       String?
+  inventorySyncEnabled     Boolean   @default(false)
+  // Which platform's stock counts win: "SHOPIFY" | "SQUARE". Every shop has
+  // one from the moment its settings row exists — Shopify by default, because
+  // this is a Shopify app and Shopify is where most merchants already keep the
+  // count they trust. The merchant flips it to SQUARE from Settings if Square
+  // is where they count stock instead. The chooser used to allow a third
+  // "not set" state, which meant every consumer carried a null branch and the
+  // enable path carried a gate that only ever blocked onboarding;
+  // 20260729100000_default_inventory_authority added the default and backfilled
+  // the remaining nulls — SQUARE for shops that were already syncing under the
+  // old null-resolves-to-SQUARE engine rule, SHOPIFY for everyone else.
+  //
+  // Still `?` because SET NOT NULL is the contract half of that migration and
+  // waits for a later release (prisma/migrations/README.md). Nothing depends on
+  // the constraint: resolveInventoryAuthority in app/.server/shop-settings.ts
+  // reads a null as the same SHOPIFY default the column now writes.
+  inventoryAuthority       String?   @default("SHOPIFY")
+  // When the merchant last reviewed a dry-run diff and confirmed the baseline
+  // sync for the CURRENT location pair + authority. Null means never: the
+  // enable toggle stays locked until a review-and-confirm completes without
+  // errors. The location and authority setters null this out — a baseline is
+  // only meaningful for the regime it was confirmed under. Shops that enabled
+  // sync before the consent layer shipped keep a null here; the settings
+  // action grandfathers already-enabled shops (turning OFF must always work,
+  // and their running sync IS a confirmed baseline in the old semantics).
+  baselineConfirmedAt      DateTime?
+  // OPERATOR hold on this shop's inventory writes. Deliberately a separate
+  // column from inventorySyncEnabled, which belongs to the MERCHANT: the two
+  // record different facts and are restored by different people.
+  //
+  // Why it exists: the runbook's containment step used to be "UPDATE
+  // ShopSettings SET inventorySyncEnabled = false". That does not contain
+  // anything, because the RECONCILE_INVENTORY job path runs with
+  // `allowUnenabled: true` and never consults the toggle at all (the first
+  // baseline legitimately runs while the toggle is still off, since confirming
+  // it is what unlocks it). So every already-queued baseline kept pushing stock
+  // while the operator believed writes were stopped. This column is the gate
+  // that path DOES respect, checked ahead of the allowUnenabled branch.
+  //
+  // Why not reuse the merchant toggle: overwriting it destroys the only record
+  // of which shops the merchant had chosen to sync, so after the incident the
+  // operator can either leave everyone off or re-enable shops that never wanted
+  // it. Clearing THIS column restores exactly the prior per-shop state.
+  //
+  // Polarity is the opposite of the removed INVENTORY_SYNC_WRITES_ENABLED gate
+  // (C0.1) and that is the whole point: NULL, the default for every row that
+  // ever existed, means "running". An operator has to write a value to stop a
+  // write, so this can never become a second silent reason a merchant's sync
+  // does not work, which is why that gate was removed.
+  //
+  // Read by every path that writes stock, not just the sync engine: it is a
+  // conjunct of getSyncConfig().enabled, checked ahead of allowUnenabled at the
+  // top of reconcileInventory, refused by confirm-sync, and a conjunct of
+  // resolveSeed in app/.server/shopify/import-from-square.ts, because seeding an
+  // import writes live Square counts into Shopify (and can overwrite an
+  // already-imported product's stock, since productSet upserts by Square item
+  // id). Any new write path has to join that list or containment leaks there.
+  //
+  // A timestamp rather than a boolean so the row also answers "since when",
+  // which is what an incident timeline is reconstructed from.
+  inventorySyncSuspendedAt DateTime?
+
+  // The Shopify access scopes this installation actually granted, comma
+  // separated exactly as Shopify reports them (to-do.md P1-3.3). Persisted so
+  // the webhook hot path can gate a write on the real grant with a column read
+  // instead of an Admin API round trip: a sync write must never depend on a
+  // provider call being available. Refreshed at afterAuth and by the
+  // app/scopes_update webhook. Null means never recorded, which every consumer
+  // treats as NOT granted — an unknown grant may not authorize a write.
+  // Session.scope is deliberately not the authority: it goes stale for any
+  // shop whose scopes_update delivery was missed.
+  shopifyGrantedScopes   String?
+  shopifyScopesCheckedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// One Square account linked per shop. v1 stores mainLocationId only;
+// a SquareLocation model is added later for per-location inventory/analytics.
+model SquareConnection {
+  id              String    @id @default(cuid())
+  shop            String    @unique
+  merchantId      String
+  merchantName    String?
+  mainLocationId  String?
+  accessToken     String // AES-256-GCM, base64(iv.tag.ciphertext)
+  refreshToken    String // encrypted the same way
+  expiresAt       DateTime // access token expiry (~30 days, refreshed on use)
+  scopes          String // granted scopes, space-separated
+  // Square's own `latest_time` from the last successful sync — the exclusive
+  // `begin_time` for the next delta. Server-provided on purpose: a locally
+  // generated timestamp would drop updates whenever our clock runs ahead of
+  // Square's. Null means no baseline yet, so the next sync must be a FULL.
+  catalogSyncedAt DateTime?
+  // When Square last definitively rejected our credentials (a 401 whose
+  // forced token refresh also failed, or a refresh the token endpoint
+  // refused). Merchants revoke access from the Square dashboard without
+  // telling us; until they reconnect, every background call fails silently.
+  // Home reads this to show the "reconnect" banner. Cleared by persistTokens:
+  // any successful token write means the connection works again.
+  authFailedAt    DateTime?
+  // Connection GENERATION: when the merchant currently on this row became this
+  // shop's Square connection. Distinct from createdAt because persistTokens
+  // UPSERTS this row — a shop that re-authorizes as a different merchant keeps
+  // the same row (and the same createdAt) with a new merchantId, so createdAt
+  // cannot tell one generation from the next. Stamped on first connect (the
+  // default), re-stamped by wipeSquareCache when the merchant changes, and
+  // deliberately NOT moved by ordinary token rotation — a refresh is the same
+  // connection. A disconnect deletes the row outright, so a reconnect creates a
+  // fresh generation on its own.
+  //
+  // Read by the webhook-inbox worker: Square deliveries are merchant-scoped and
+  // fan out to whichever shops have that merchant connected, resolved when the
+  // worker claims the row rather than when the delivery was accepted. A shop
+  // whose connection began AFTER acceptance already pulled newer truth in its
+  // connect-time full refresh, so a queued event must not be replayed onto it.
+  connectedAt     DateTime  @default(now())
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  // Square webhooks identify a seller by merchant_id, not by shop. Not unique:
+  // one Square merchant can authorize the app on several Shopify shops, and
+  // each gets its own cache, watermark, and refresh lock.
+  @@index([merchantId])
+}
+
+// Single-use, server-side nonce for the Square OAuth authorize -> callback
+// round trip (to-do.md V9.2). The signed `state` parameter that survives the
+// top-level breakout from the Shopify admin iframe is HMAC-signed AND expiring
+// (defense in depth), but a signature alone is replayable until it expires and
+// lets the public callback read the target shop straight out of the URL. This
+// row is the authoritative binding: it records WHICH shop (and which
+// initiating Shopify session/user) started the flow, and is consumed exactly
+// once in the callback, so a replayed or attacker-substituted state cannot
+// relink a victim's Square account onto another shop.
+model SquareOAuthState {
+  id String @id @default(cuid())
+
+  // SHA-256 (base64url) of the random nonce embedded in the signed state. The
+  // raw nonce lives only in the state parameter handed to the merchant's
+  // browser; storing only its hash means a leaked DB row can't be replayed as
+  // a valid state, mirroring how Square tokens are never stored in the clear.
+  nonceHash String @unique
+
+  // The shop that initiated the connect, captured from the authenticated
+  // Shopify admin session — the authoritative target of the resulting Square
+  // link. The callback uses THIS shop, never the one claimed by the URL/state
+  // payload alone.
+  shop String
+
+  // The initiating Shopify session id, and (when the token is online) the
+  // associated user id, recorded so the link is bound to the context that
+  // started the flow rather than to anyone who can present the state later.
+  sessionId String
+  userId    String?
+
+  // Where to send the browser back inside the Shopify admin after the callback
+  // completes. Currently derived from `shop`; persisted for completeness and
+  // future non-dashboard entry points.
+  returnPath String?
+
+  // Consumed exactly once: the callback flips consumedAt via a guarded
+  // updateMany (consumedAt IS NULL), so a second presentation of the same
+  // state matches zero rows and is rejected.
+  consumedAt DateTime?
+  expiresAt  DateTime
+  createdAt  DateTime  @default(now())
+
+  // Garbage-collect stale rows by expiry.
+  @@index([expiresAt])
+}
+
+// Cached copy of one Square catalog item (Square is the source of truth;
+// this table exists so the Item Library can render without hitting Square on
+// every page load). Written only by the refresh engine in
+// app/.server/square/refresh.ts — never mutated directly by routes.
+model SquareItem {
+  id   String @id @default(cuid())
+  shop String
+
+  squareItemId String
+  name         String
+  description  String?
+  itemType     String? // item_data.product_type
+  status       String // ACTIVE | ARCHIVED (item_data.is_archived)
+
+  categorySquareId String?
+  categoryName     String? // denormalized for list rendering without a join
+  imageUrl         String?
+
+  presentAtAllLocations Boolean  @default(false)
+  locationIds           String[] // item_data.present_at_location_ids
+
+  soldByText       String? // unit summary across the item's variations
+  // Sort key for the Locations column: "All locations" or the first
+  // location's name. Denormalized because locationIds is an id array Prisma
+  // can't order by; recomputed by syncLocationsLabels after every refresh.
+  locationsLabel   String?
+  priceMinCents    Int?
+  priceMaxCents    Int?
+  hasVariablePrice Boolean @default(false)
+  currency         String?
+  // Denormalized minimum normalized SKU across the item's variations, for the
+  // Item Library's SKU sort. Recomputed on every refresh write (see
+  // buildItemRow in app/.server/square/refresh.ts).
+  skuMin           String?
+
+  variationCount Int @default(0)
+
+  // SOURCE REVISION (to-do.md P2-6.1). `version` is Square's monotonic
+  // optimistic-concurrency counter for this catalog object; `sourceUpdatedAt` is
+  // its CatalogObject.updated_at. Every writer compares them against what is
+  // already stored and applies ONLY when stored <= incoming, atomically, in the
+  // UPDATE's own WHERE. Database arrival order is NOT sufficient: the full
+  // refresh's snapshot fetch takes minutes, refreshSingleItem takes no refresh
+  // lock, and the durable webhook inbox can replay a delivery long after it was
+  // accepted — so an OLDER snapshot routinely reaches the write phase after a
+  // newer one and would otherwise silently overwrite fresher truth.
+  version         BigInt?
+  sourceUpdatedAt DateTime?
+
+  rawJson Json // full CatalogObject as last fetched, for fields not modeled above
+
+  // Set when a per-item refresh fails; cleared on the next successful write.
+  refreshError    String?
+  lastRefreshedAt DateTime
+
+  // Set to the owning RefreshLog.id on every full-refresh write; rows whose
+  // syncStamp doesn't match the latest FULL log are swept as deleted-in-Square.
+  syncStamp String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  variations SquareVariation[]
+
+  @@unique([shop, squareItemId])
+  // `id` is the trailing column so the default sort's keyset order
+  // (ORDER BY name, id) is served directly by this btree (to-do.md P2-10.3).
+  @@index([shop, name, id])
+  @@index([shop, status])
+  @@index([shop, categorySquareId])
+  @@index([shop, syncStamp])
+  // Item Library keyset-pagination composites (to-do.md P2-10.2/P2-10.3). Each
+  // backs one sort column's ORDER BY <col>, id — the stable (sortValue, id)
+  // cursor order — so the loader serves a page with an index range scan instead
+  // of a per-tenant seqscan + top-N sort (measured 2.7k -> ~55 shared buffers
+  // at 50k items). `id` (the unique tie-breaker keyset needs) is the trailing
+  // column so the index returns the page already ordered. A btree ASC index is
+  // NULLS LAST by default, matching buildItemOrderBy's `nulls: "last"` natural
+  // ASC sorts; createdAt (NOT NULL) serves both added directions. NOTE: the DESC
+  // natural sorts on the nullable columns request DESC NULLS LAST, which a plain
+  // ASC btree cannot serve backward (backward = DESC NULLS FIRST) and Prisma
+  // cannot express as an index, so those five (sourceUpdatedAt included, and
+  // updated-desc is the DEFAULT sort) still top-N sort — see library-query.ts.
+  @@index([shop, priceMinCents, id])
+  @@index([shop, categoryName, id])
+  @@index([shop, locationsLabel, id])
+  @@index([shop, createdAt, id])
+  @@index([shop, sourceUpdatedAt, id])
+  @@index([shop, skuMin, id])
+}
+
+// One row per Square item variation (SKU level). Always deleted/recreated as
+// a unit with its parent SquareItem in the per-item refresh transaction.
+model SquareVariation {
+  id   String @id @default(cuid())
+  shop String
+
+  squareVariationId String
+  itemId            String
+  item              SquareItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  squareItemId      String
+
+  name        String?
+  sku         String?
+  ordinal     Int     @default(0)
+  pricingType String?
+  priceCents  Int?
+  currency    String?
+
+  measurementUnitId    String?
+  unitName             String?
+  // Decimal places Square's measurement unit permits (measurement_unit_data
+  // .precision). 0 means whole-unit tracking; > 0 means the unit permits
+  // fractional inventory Shopify's integer stock cannot represent, so such a
+  // variation is UNSUPPORTED_FRACTIONAL_INVENTORY even when its current count
+  // happens to be integral. null means this variation has NO measurement unit
+  // (integer-safe) — never "unknown": a unit-bearing variation whose precision
+  // Square omitted is stored as Square's documented default of 3, and
+  // 20260724070000 backfilled the pre-column rows the same way, so an unread
+  // precision can never read as integer-safe.
+  measurementPrecision Int?
+
+  sellable  Boolean @default(true)
+  stockable Boolean @default(true)
+
+  // Source revision of the VARIATION catalog object itself — same contract and
+  // same reasons as SquareItem.version / SquareItem.sourceUpdatedAt above. A
+  // variation is written as part of its parent item's write, but it carries its
+  // own version, so the guard is evaluated per variation.
+  version         BigInt?
+  sourceUpdatedAt DateTime?
+
+  // { [locationSquareId]: quantity } — IN_STOCK counts only, stockable
+  // variations only.
+  inventory             Json?
+  inventoryTotal        Float?
+  // { [locationSquareId]: ISO-8601 } — Square's InventoryCount.calculated_at for
+  // the newest count applied to that location's entry in `inventory` above
+  // (to-do.md P2-6.1). Inventory is NOT part of the catalog version: a count
+  // change never bumps CatalogObject.version, so the catalog guard says nothing
+  // about it and it needs a watermark of its own. It is per LOCATION because the
+  // map is merged per location — a webhook reports only the locations that
+  // changed, so one stale location must be dropped without discarding the
+  // sibling locations the same delivery carries. Null (or a missing key) means
+  // no ordering information for that location, which applies the write.
+  inventoryCalculatedAt Json?
+
+  rawJson Json
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([shop, squareVariationId])
+  @@index([shop, sku])
+  @@index([itemId])
+  // Trigram GIN over the SKU (to-do.md P2-10.2). The Item Library `q` search
+  // matches an item OR any of its variations' SKUs with a leading-wildcard
+  // ILIKE '%q%', which the [shop, sku] btree above cannot serve. Without this,
+  // every catalog search scanned the whole SquareVariation table once to
+  // resolve the `variations.some(sku contains)` EXISTS (measured 4.8k shared
+  // buffers, term-independent); the trigram index turns that into a ~13-710
+  // buffer bitmap scan. Requires the pg_trgm extension (created in the
+  // accompanying migration).
+  @@index([sku(ops: raw("gin_trgm_ops"))], type: Gin, map: "SquareVariation_sku_trgm_idx")
+}
+
+model SquareCategory {
+  id   String @id @default(cuid())
+  shop String
+
+  squareCategoryId String
+  name             String
+
+  // Source revision — same contract as SquareItem.version / sourceUpdatedAt.
+  // A category rename fans out to every item that references it, so applying a
+  // stale rename would also re-denormalize a stale categoryName onto them.
+  version         BigInt?
+  sourceUpdatedAt DateTime?
+
+  rawJson Json
+
+  syncStamp String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([shop, squareCategoryId])
+  @@index([shop, name])
+}
+
+// Deliberately carries NO source-revision column (to-do.md P2-6.1): Square's
+// Location object exposes neither a version nor an updated_at, so there is
+// nothing to compare an incoming write against. Locations are only ever written
+// by the full refresh, which holds the per-shop refresh lock for its whole write
+// phase, and a wrongly-ordered location row self-heals on the next refresh
+// rather than leaving a permanent mark (see sweepStale).
+model SquareLocation {
+  id   String @id @default(cuid())
+  shop String
+
+  squareLocationId String
+  name             String
+  status           String
+
+  rawJson Json
+
+  syncStamp String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([shop, squareLocationId])
+}
+
+// A merchant-declared expectation that matching products or variants live on
+// one platform only. A Title condition covers a product. SKU and Variant
+// conditions cover matching variants only. If a covered item turns up on BOTH
+// platforms, that is a rule violation. Rules never write to either catalog.
+model PlatformRule {
+  id   String @id @default(cuid())
+  shop String
+
+  platform String // SHOPIFY | SQUARE — the only platform covered products should live on
+  enabled  Boolean @default(true) // inactive rules are kept but ignored by the comparison
+
+  // RuleCondition[] (see app/lib/rules.ts):
+  // { field: "sku" | "title" | "variant_title", operator: "is" | "starts_with" | "contains", value: string }
+  // A product or one variant matches when it satisfies ALL conditions.
+  conditions Json
+
+  notes String? // optional merchant note, max 255 chars
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([shop])
+}
+
+// Lifecycle of a ProductLink / VariantLink (to-do.md P1-4.1). ACTIVE is the
+// only live state; the rest record WHY a link stopped being a usable 1:1
+// identity so a later verification/sweep job can act on it without discarding
+// the audit trail by hard-deleting the row:
+//  ACTIVE         — both sides exist and correspond 1:1.
+//  SOURCE_DELETED — the SOURCE-platform object is gone (see the source/target
+//                   convention on ProductLink below).
+//  TARGET_DELETED — the TARGET-platform object is gone.
+//  BROKEN         — both sides still exist but no longer correspond (e.g. the
+//                   SKU set diverged, or the pairing is no longer 1:1).
+//  DISCONNECTED   — a merchant explicitly unlinked the pair.
+// The jobs that TRANSITION links out of ACTIVE are later P1-4.x work; this
+// milestone only adds the fields (existing rows default to ACTIVE).
+enum LinkStatus {
+  ACTIVE
+  SOURCE_DELETED
+  TARGET_DELETED
+  BROKEN
+  DISCONNECTED
+}
+
+// A durable identity link between a Shopify product and a Square item.
+// Import/export links are facts because Quadru created the counterpart;
+// CONFIRMED links record a merchant decision; AUTO links are admitted only
+// for complete, globally unique, one-to-one SKU sets. The per-side unique
+// constraints keep every source strictly 1:1.
+//
+// Source/target convention (which platform is SOURCE and which is TARGET,
+// keyed by `source` — the meaning of SOURCE_DELETED / TARGET_DELETED depends
+// on it). The single code-side source of truth is linkSidesForSource() in
+// app/.server/catalog-links.ts; keep the two in sync:
+//  IMPORT    — Quadru read a SQUARE item and CREATED the Shopify product, so
+//              SOURCE = Square (the origin), TARGET = Shopify (the counterpart).
+//  EXPORT    — the mirror image: Quadru read a SHOPIFY product and CREATED the
+//              Square item, so SOURCE = Shopify, TARGET = Square.
+//  CONFIRMED — both objects pre-existed and a merchant matched them; there is
+//              no creation direction, so by convention SOURCE = Shopify (the
+//              shop we authenticate as, the merchant's primary catalog) and
+//              TARGET = Square.
+//  AUTO      — same convention as CONFIRMED: pre-existing on both sides,
+//              SOURCE = Shopify, TARGET = Square.
+model ProductLink {
+  id   String @id @default(cuid())
+  shop String
+
+  shopifyProductId String // gid://shopify/Product/...
+  squareItemId     String // Square catalog object id
+  source           String // IMPORT | EXPORT | CONFIRMED | AUTO
+
+  // Lifecycle (see LinkStatus above). ACTIVE for every link created today;
+  // read models treat only ACTIVE links as live identity facts.
+  status          LinkStatus @default(ACTIVE)
+  // When the SOURCE-platform object was observed deleted (null unless status
+  // records a source deletion). targetDeletedAt is the TARGET-platform twin.
+  // "Source"/"target" here follow the per-`source` convention above.
+  sourceDeletedAt DateTime?
+  targetDeletedAt DateTime?
+  // When a verification pass last confirmed both sides still exist and match.
+  // Set at creation (a freshly created link is verified by construction) and
+  // advanced by later verification jobs; null only for pre-P1-4.1 rows.
+  lastVerifiedAt  DateTime?
+  // Human-readable audit detail for the current non-ACTIVE status (which
+  // object went away, what was observed). Null while ACTIVE.
+  statusReason    String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  variantLinks VariantLink[]
+
+  @@unique([shop, squareItemId])
+  @@unique([shop, shopifyProductId])
+  @@index([shop])
+  @@index([shop, status])
+}
+
+// The variant-grain half of a ProductLink: which Shopify variant is which
+// Square variation. Kept as its own rows (not JSON on the parent) so both
+// sides stay individually unique per shop and queryable in either direction.
+model VariantLink {
+  id   String @id @default(cuid())
+  shop String
+
+  productLinkId String
+  productLink   ProductLink @relation(fields: [productLinkId], references: [id], onDelete: Cascade)
+
+  shopifyVariantId  String // gid://shopify/ProductVariant/...
+  squareVariationId String // Square catalog object id
+
+  // Shopify's InventoryItem id for this variant. Populated at import (the
+  // productSet response echoes it back) or by the Phase C backfill for
+  // links created another way (auto/confirmed). The sync engine needs this
+  // to write inventory levels without a lookup on every write.
+  inventoryItemId  String?
+  lastSyncedQty    Int?
+  lastSyncedAt     DateTime?
+  // updated_at of the newest Shopify inventory_levels/update event processed
+  // for this link. Shopify doesn't guarantee webhook ordering; the reverse
+  // path drops any delivery older than this so an out-of-order pair can't
+  // turn a stale absolute level into a phantom Square adjustment.
+  lastLevelEventAt DateTime?
+  // calculated_at of the newest Square inventory count processed for this
+  // link — the Square-side twin of lastLevelEventAt. Square-authoritative
+  // mode never needs it (counts are absolutes there), but the Shopify-
+  // authoritative mode consumes counts as DELTAS, where an out-of-order
+  // pair would mint a phantom adjustment into Shopify.
+  lastCountEventAt DateTime?
+
+  // Variant-grain lifecycle, same semantics and source/target convention as the
+  // parent ProductLink (see LinkStatus + ProductLink above). A variant link
+  // can go non-ACTIVE on its own — a single variation deleted, or a SKU that no
+  // longer pairs 1:1 — while its parent product link stays ACTIVE.
+  status          LinkStatus @default(ACTIVE)
+  sourceDeletedAt DateTime?
+  targetDeletedAt DateTime?
+  lastVerifiedAt  DateTime?
+  statusReason    String?
+
+  createdAt DateTime @default(now())
+
+  @@unique([shop, squareVariationId])
+  @@unique([shop, shopifyVariantId])
+  @@index([productLinkId])
+  @@index([shop])
+  @@index([shop, inventoryItemId])
+  @@index([shop, status])
+}
+
+// A Square item write whose ProductLink may not have been recorded — the
+// crash window between the Square upsert succeeding and the local link
+// landing. A retry replays the stored request verbatim (same idempotency
+// key, byte-identical body), so Square answers with the objects created the
+// first time and the link attaches to them instead of a duplicate.
+model PendingSquareExport {
+  shop             String
+  shopifyProductId String
+
+  // { bodyJson: string, variantIds: string[] } — the body pre-serialized so
+  // a jsonb round trip can't reorder keys, and the Shopify variant ids in
+  // the same order as the body's variations.
+  payload Json
+
+  createdAt DateTime @default(now())
+
+  @@id([shop, shopifyProductId])
+}
+
+// One row of Catalog view counts per shop per UTC day; the newest write
+// wins, so a day's row ends up holding its final counts. The metrics bar's
+// range picker (Today / Last 7 days / Last 30 days) compares live counts
+// against these as baselines.
+model CatalogCountsDay {
+  shop String
+  // UTC calendar date, YYYY-MM-DD — string so lexicographic order is
+  // chronological.
+  day  String
+
+  counts Json
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@id([shop, day])
+}
+
+// One row per refresh attempt (full catalog sweep or single-item touch-up),
+// so the UI can show progress/last-result without polling Square directly.
+model RefreshLog {
+  id   String @id @default(cuid())
+  shop String
+
+  type               String // FULL | ITEM
+  targetSquareItemId String? // set for type = ITEM
+
+  status String // RUNNING | SUCCESS | ERROR
+
+  startedAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  itemsFetched      Int?
+  variationsFetched Int?
+  categoriesFetched Int?
+  locationsFetched  Int?
+  inventoryCounts   Int?
+  itemsDeleted      Int?
+
+  errorMessage String?
+
+  @@index([shop, startedAt(sort: Desc)])
+  @@index([shop, status])
+}
+
+// Renewable lease: at most one refresh (FULL or DELTA) running per shop at a
+// time (to-do.md P2-7.2). Same lease/fencing vocabulary as WebhookInbox's
+// worker lease, one row per shop rather than per work item:
+//   - the row is PERMANENT. A release does not delete it, it frees it
+//     (refreshLogId/ownerId null, leaseUntil in the past), so `fencingToken`
+//     keeps counting up across refreshes instead of restarting.
+//   - `leaseUntil` replaces the old fixed "a lock older than 20 minutes is
+//     dead" rule. A live holder RENEWS after every provider page and every
+//     write batch, so a legitimately long refresh is never declared dead,
+//     while a crashed one becomes stealable one lease window later.
+//   - `fencingToken` is monotonic per shop and re-minted on every acquisition.
+//     Every catalog write of the holding refresh is guarded on it inside the
+//     write's own transaction, so a stalled worker whose lease was stolen
+//     cannot land a single row after its successor took over.
+model RefreshLock {
+  shop String @id
+
+  // The RefreshLog this lease is held for, and the process holding it. Both
+  // null while the row is free (released).
+  refreshLogId String?
+  ownerId      String?
+
+  // Monotonic per shop: seeded from the wall clock in milliseconds and only
+  // ever increased, so a token is never reused even if the row is deleted and
+  // recreated (teardown wipes it on uninstall / merchant change).
+  fencingToken BigInt @default(0)
+
+  // When the current holder's claim expires. In the past == free.
+  leaseUntil  DateTime @default(now())
+  // Last renewal by the holder — observability for "is this refresh alive".
+  heartbeatAt DateTime @default(now())
+
+  lockedAt DateTime @default(now())
+}
+
+// Durable catalog-refresh trigger (to-do.md P1-2.4): the persistent replacement
+// for the old in-memory setTimeout debounce. A Square catalog.version.updated
+// carries no information about what changed and can arrive in bursts, so one
+// row per shop coalesces a burst into a single owed delta; `runAfter` is pushed
+// forward on every new event (the debounce window) and the background drain
+// runs the delta once it is due. A durable row — unlike a process-local timer —
+// survives a restart, and it is retained (never discarded) when a refresh is
+// already running, so a coalesced trigger is never lost.
+model SquareRefreshTrigger {
+  shop      String   @id
+  // Earliest time the owed delta may run. Bumped forward on each new event to
+  // debounce; the drain only picks up rows whose runAfter has elapsed.
+  runAfter  DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([runAfter])
+}
+
+// Durable periodic-reconciliation schedule (to-do.md P1-2.5): one row per
+// connected shop, holding the next-due time for the background drift check so
+// missed or dead-lettered webhooks are repairable on a timer that survives a
+// restart. Database-backed on purpose — a process-local setInterval is not
+// load-bearing: on boot the drain seeds a row per SquareConnection and runs
+// every row whose runAfter has elapsed, so a schedule is never lost to a crash
+// and resumes exactly where the persisted state left it. Claiming advances
+// runAfter under a guarded compare-and-set BEFORE the run, so two overlapping
+// drains can never fire the same due tick twice (idempotent). The last-run
+// summary columns are the observable result of each cycle: how many linked
+// variants drifted, whether the gated repair ran, and any error. Drift
+// DETECTION is strictly read-only; any repair goes through reconcileInventory,
+// which re-checks every per-shop gate itself: the inventorySyncEnabled toggle,
+// the mapped Square/Shopify location pair, the granted inventory write scope on
+// whichever side the chosen authority writes, ACTIVE-only variant links, and
+// the sync lock. The drain adds no write path of its own, so a shop that fails
+// any of those records a repair_ cycle that pushed nothing (not_configured for
+// the toggle and mapping, busy for a held lock, completed-with-errors for a
+// missing write scope) rather than a write.
+model ReconciliationSchedule {
+  shop String @id
+
+  // Earliest time the next periodic reconciliation may run. Advanced by a full
+  // interval when a drain claims the tick; the drain only picks up rows whose
+  // runAfter has elapsed. Same durable-timer shape as SquareRefreshTrigger.
+  runAfter DateTime
+
+  // Observable result of the most recent completed cycle.
+  lastRunAt        DateTime?
+  // in_sync | no_links | not_configured | repair_<reconcile-status> | error.
+  // The ReconciliationStatus union in app/.server/reconciliation-schedule.ts is
+  // the authoritative list; this comment mirrors it for readers of the schema
+  // alone, so keep the two in step.
+  lastStatus       String?
+  // Linked variants whose authoritative-side quantity differed from the other
+  // side at the mapped location on the last read-only detection pass.
+  lastDriftCount   Int?
+  // Variants the gated repair actually pushed, when a repair ran and cleared
+  // every per-shop gate reconcileInventory re-checks.
+  lastRepairPushed Int?
+  lastError        String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([runAfter])
+}
+
+// One row per inventory sync write (either direction) or reconciliation
+// batch, so Settings can show "last sync activity" without polling Square or
+// Shopify. Echo skips (desired === watermark, i.e. nothing to do) are
+// deliberately NOT logged here — they would drown the real activity in noise
+// for a store whose Square and Shopify counts already agree.
+model SyncEvent {
+  id   String @id @default(cuid())
+  shop String
+
+  direction String // SQUARE_TO_SHOPIFY | SHOPIFY_TO_SQUARE | RECONCILE
+
+  variantLinkId     String?
+  squareVariationId String?
+  inventoryItemId   String?
+
+  fromQty Int?
+  toQty   Int?
+  delta   Int?
+
+  status String // SUCCESS | CONFLICT | ERROR
+  error  String?
+
+  createdAt DateTime @default(now())
+
+  @@index([shop, createdAt(sort: Desc)])
+}
+
+// Advisory lock for reconcileInventory, mirroring RefreshLock exactly. A
+// separate table (rather than reusing RefreshLock) so a catalog refresh and
+// an inventory reconciliation for the same shop never block each other.
+model SyncLock {
+  shop      String   @id
+  syncLogId String
+  lockedAt  DateTime @default(now())
+}
+
+// Durable ledger of every outbound inventory mutation to a provider (Shopify
+// or Square), written and committed BEFORE the mutation leaves the app
+// (to-do.md P1-1.1). It generalizes PendingSquareExport's
+// persist-before-external-write pattern — preserve the immutable request and
+// replay it, rather than rebuilding it from a mutable watermark — to inventory
+// writes. One row per provider operation, keyed by (provider, idempotencyKey):
+// a replay of the same key lands on the same row (attempts incremented) rather
+// than duplicating intent. The retry/reconciliation state machine that consumes
+// this ledger is P1-1.2+; the columns here (attempts, a status with room for
+// reconciling/terminal states, reconciliationResult) exist so that later work
+// needs no further migration.
+model ProviderOperation {
+  id String @id @default(cuid())
+
+  // SHOPIFY | SQUARE — the provider the mutation targets.
+  provider  String
+  // SQUARE_TO_SHOPIFY | SHOPIFY_TO_SQUARE | RECONCILE — same vocabulary as
+  // SyncEvent.direction; the data flow this write belongs to.
+  direction String
+  // The specific write kind: inventorySetQuantities, inventoryAdjustQuantities,
+  // inventoryItemUpdateTracked, or squareInventoryChangesBatchCreate.
+  operation String
+
+  // The idempotency key actually sent to the provider (Shopify @idempotent key
+  // / Square idempotency_key), or a deterministic synthesized key for a
+  // mutation the provider takes none for (inventoryItemUpdate tracked). Unique
+  // per provider so a retry with the same key replays onto this same row.
+  idempotencyKey String
+
+  // The upstream delivery/event that caused this write — a Square webhook event
+  // id, a Shopify inventory_levels/update delivery id, or a reconcile run id —
+  // for tracing an operation back to its trigger.
+  sourceEventId String?
+
+  shop          String
+  // The VariantLink this operation is for, when it targets exactly one. Null
+  // for batch operations spanning several links (their inventory-item /
+  // variation ids live in requestBody); mirrors SyncEvent.variantLinkId.
+  variantLinkId String?
+
+  // Exactly what was sent, pre-serialized so a jsonb round trip can't reorder
+  // keys (the PendingSquareExport lesson): the Square request-body string, or
+  // JSON.stringify of the Shopify GraphQL variables. requestHash is a stable
+  // SHA-256 of it, so P1-1.2 can prove a retry reuses byte-equivalent params.
+  requestBody String
+  requestHash String
+
+  // PENDING | SUCCESS | ERROR today; the field is a string so the
+  // reconciling/terminal states P1-1.3+ adds need no migration. A transport
+  // failure (ambiguous outcome) deliberately leaves the row PENDING.
+  status   String
+  attempts Int    @default(1)
+
+  // Identifiers echoed back by the provider (Shopify request-id header; Square
+  // response/request id), for support and for cross-checking a landed write.
+  providerRequestId  String?
+  providerResponseId String?
+
+  error String?
+
+  // Set when a later reconciliation resolves an ambiguous outcome against live
+  // provider state (P1-1.4 / P1-1.5); for P1-1.3 also records the
+  // PREVIOUS_ATTEMPT_FAILED recovery decision + successorKey. Null until then.
+  reconciliationResult Json?
+
+  // Immutable verification context, set at CREATE and never overwritten on
+  // replay (to-do.md P1-1.3). Lets a PREVIOUS_ATTEMPT_FAILED verification and a
+  // terminal-redelivery watermark commit use the ORIGINAL intended result even
+  // after lastSyncedQty moved. Shape:
+  //   { authority: "SET" | "ADJUST" | "RECONCILE_SET",
+  //     items: [{ variantLinkId, inventoryItemId, locationId, base, target }] }
+  //   target = intended absolute available; base = pre-mutation available
+  //   (changeFromQuantity for SET / baseQty for ADJUST / null for RECONCILE_SET).
+  verification Json?
+
+  // On a fresh-key SUCCESSOR minted after PREVIOUS_ATTEMPT_FAILED verified the
+  // original did not land, the predecessor's idempotencyKey. A row with
+  // predecessorKey set is already a successor and must NOT mint another
+  // (one-successor bound). The compound unique enforces at most one successor
+  // per predecessor; NULLs are distinct in PostgreSQL so ordinary rows are free.
+  predecessorKey String?
+
+  // Committed immediately before each provider send attempt. Webhook workers
+  // compare this with the delivery's durable receivedAt (rather than their
+  // eventual processing time) so an outbound write's echo remains identifiable
+  // after a queue delay or process restart.
+  lastAttemptAt DateTime?
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  completedAt DateTime?
+
+  @@unique([provider, idempotencyKey])
+  @@unique([provider, predecessorKey])
+  @@index([shop, createdAt(sort: Desc)])
+  @@index([shop, status])
+  @@index([variantLinkId])
+}
+
+// A saved table view, admin-style: a named bundle of filters + sort +
+// column visibility for one of the app's index pages. Per shop (the app
+// authenticates as the shop, so staff share the list). `page` scopes the
+// list per surface ("square-products" today; Catalog can join later).
+model SavedView {
+  id   String @id @default(cuid())
+  shop String
+  page String
+
+  name     String
+  position Int    @default(0)
+  // { status?, category?, location?, sort?, columns: { category, locations,
+  //   status, price } } — parsed and validated in app/.server/saved-views.ts.
+  config   Json
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([shop, page, name])
+  @@index([shop, page, position])
+}
+
+// Read-optimized, per-shop catalog facts for Sidekick app-data tools. These
+// rows are populated by Shopify sweeps/webhooks and Square cache refreshes;
+// Sidekick never performs a request-time Admin or Square API crawl.
+model SidekickSkuEntry {
+  shop   String
+  source String // SHOPIFY | SQUARE
+
+  sourceId      String
+  parentId      String?
+  sku           String
+  normalizedSku String
+  name          String?
+  variant       String?
+  category      String?
+  status        String?
+  inventory     Float?
+  priceCents    Int?
+  currency      String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@id([shop, source, sourceId])
+  @@index([shop, normalizedSku])
+  @@index([shop, source])
+  @@index([shop, source, parentId])
+  @@index([shop, category])
+}
+
+// Per-product source revision of the Shopify half of the read model
+// (to-do.md P2-6.2). A webhook patch touches ONE product, so the shop-wide
+// `shopifyDataAt` cannot order it against a full sweep: the two are not
+// alternatives to each other, and a sweep is only stale for the products
+// patched after its snapshot was taken. One row per product records the source
+// revision (Shopify `updated_at`, or processing time for a delete, which
+// carries no timestamp) the read model currently reflects. Rows are pruned by
+// the next full sweep that supersedes them.
+model SidekickProductRevision {
+  shop     String
+  source   String // SHOPIFY | SQUARE
+  parentId String
+
+  dataAt DateTime
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@id([shop, source, parentId])
+  @@index([shop, source, dataAt])
+}
+
+// Freshness and the last materialized Catalog overview are kept separately
+// from SKU rows so every tool can degrade explicitly in one bounded read.
+model SidekickReadState {
+  shop String @id
+
+  // shopifyDataAt       — newest source revision applied by ANY writer.
+  // shopifySweptAt      — snapshot time of the newest full replacement
+  //                       published; fences sweeps against each other and
+  //                       schedules the next one.
+  // shopifyIncompleteAt — newest event known to have changed the catalog that
+  //                       could not be applied; a sweep whose snapshot predates
+  //                       it must not declare the index complete.
+  shopifyDataAt       DateTime?
+  shopifySweptAt      DateTime?
+  shopifyIncompleteAt DateTime?
+  shopifyComplete     Boolean   @default(false)
+
+  // The two Square clocks answer two different questions, and only the second
+  // one can say whether the index is trustworthy right now. Same split the
+  // Shopify half has always had (shopifyDataAt vs shopifySweptAt), applied to
+  // Square for the same reason.
+  //
+  // squareDataAt     — DATA clock: how old the Square data behind this index
+  //                    is. Stamped from SquareConnection.catalogSyncedAt, which
+  //                    is Square's OWN latest_time: the newest catalog CHANGE,
+  //                    not the last successful sync. A catalog nobody edits
+  //                    holds this still forever, however many syncs succeed, so
+  //                    it cannot measure staleness on its own.
+  // squareVerifiedAt — VERIFICATION clock: when a refresh last CONFIRMED this
+  //                    index against Square, which is what staleness actually
+  //                    asks and what freshness() measures. Only a
+  //                    whole-catalog refresh stamps it (the full pull, or a
+  //                    delta whose begin_time window Square answered in full);
+  //                    a reprojection of the local cache and a single-item
+  //                    refresh prove nothing about the rest of the catalog and
+  //                    leave it alone. Disconnecting clears it exactly like
+  //                    squareDataAt. Null on rows written before the clocks
+  //                    were split; those fall back to squareDataAt, which is
+  //                    what they were already measured from.
+  squareDataAt     DateTime?
+  squareVerifiedAt DateTime?
+  squareConnected  Boolean   @default(false)
+  squareComplete   Boolean   @default(false)
+
+  catalogCounts       Json?
+  catalogCountsDataAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Off-to-the-side staging area for a read-model generation being built
+// (to-do.md P2-10.4). A full sweep / Square rebuild materializes its rows here
+// in bounded batches OUTSIDE the per-shop writer lock, then a short flip
+// transaction copies this generation into SidekickSkuEntry with one server-side
+// INSERT ... SELECT and deletes the previous active rows — so the writer lock
+// is held only for the atomic flip, not the whole insert, and no reader ever
+// observes a half-built generation (nothing reads this table). `generation` is
+// a per-build id (randomUUID), which isolates concurrent builds from each other
+// completely; each build GCs exactly its own rows in a finally block.
+model SidekickStage {
+  shop       String
+  source     String // SHOPIFY | SQUARE
+  generation String // per-build stage id (isolates concurrent builds)
+  sourceId   String
+
+  parentId      String?
+  sku           String
+  normalizedSku String
+  name          String?
+  variant       String?
+  category      String?
+  status        String?
+  inventory     Float?
+  priceCents    Int?
+  currency      String?
+
+  createdAt DateTime @default(now())
+
+  @@id([shop, source, generation, sourceId])
+  @@index([shop, source, generation])
+}
+
+// Lifecycle of one WebhookInbox row (to-do.md P1-2.1).
+//  PENDING     — durably accepted, not yet claimed by a worker.
+//  PROCESSING  — currently leased by a worker (leaseOwner/leaseExpiresAt set).
+//  RETRYABLE   — a processing attempt failed with a retryable error;
+//                nextAttemptAt gates when a worker may claim it again.
+//  COMPLETED   — processed successfully; terminal.
+//  DEAD_LETTER — exhausted retries or hit a non-retryable failure; terminal.
+// The worker (P1-2.3) that claims/leases/retries rows against this state
+// machine is deliberately NOT implemented here.
+enum WebhookInboxStatus {
+  PENDING
+  PROCESSING
+  RETRYABLE
+  COMPLETED
+  DEAD_LETTER
+}
+
+// Durable webhook inbox (to-do.md P1-2.1): every provider webhook delivery is
+// recorded and committed here BEFORE the receiving route returns 2xx, so an
+// acknowledged delivery can never be lost to a crash between "durably
+// accepted" and "processed". Same persist-before-external-effect shape as
+// ProviderOperation (P1-1.1) and PendingSquareExport, applied to the INBOUND
+// side: the exact bytes the provider sent are preserved verbatim so a worker
+// (P1-2.3) parses the SAME payload the provider delivered, never a
+// reconstruction. (provider, deliveryId) is unique so redelivery of the same
+// event — Shopify's at-least-once retries, or a merchant's webhook resend —
+// dedupes onto this same row instead of reprocessing. Wiring webhook routes to
+// insert here (P1-2.2) and the leased worker that drains PENDING/RETRYABLE
+// rows (P1-2.3) are deliberately NOT implemented by this model.
+model WebhookInbox {
+  id String @id @default(cuid())
+
+  // SHOPIFY | SQUARE — the provider this delivery came from.
+  provider   String
+  // The provider's own delivery/event identity: Shopify's X-Shopify-Webhook-Id
+  // header, or Square's event_id. Unique per provider so a redelivery of the
+  // same event dedupes instead of double-processing.
+  deliveryId String
+
+  // The tenant this event belongs to: a Shopify shop domain, or a Square
+  // merchant_id. Square events are merchant-scoped, not shop-scoped — a single
+  // Square merchant can be connected to several shops (see
+  // app/routes/webhooks.square.ts's shopsForMerchant) — so resolving this to
+  // one or more shops is a P1-2.2/worker concern, not this model's.
+  shopOrMerchantId String
+
+  // The event kind: Shopify's X-Shopify-Topic (e.g. "inventory_levels/update")
+  // or Square's `type` (e.g. "inventory.count.updated").
+  topic String
+
+  // The EXACT bytes the provider sent, preserved verbatim: JSON.stringify(payload)
+  // for Shopify (whose webhook framework hands back a parsed object, never the
+  // original request bytes), or Square's raw verified request body string. Never
+  // re-serialized — a jsonb round trip could reorder keys and change what a
+  // worker re-parses relative to what was actually delivered.
+  payload String
+
+  // The provider's own timestamp for when the underlying change occurred, when
+  // the payload carries one (e.g. Square's occurred_at). Null when the provider
+  // gives none.
+  sourceOccurredAt DateTime?
+  // When this app durably accepted the delivery (this row's commit), not when
+  // the provider generated or sent it.
+  receivedAt       DateTime  @default(now())
+
+  status   WebhookInboxStatus @default(PENDING)
+  attempts Int                @default(0)
+
+  // Lease fields for the P1-2.3 worker: which process/instance currently owns
+  // this row (leaseOwner) and until when (leaseExpiresAt). Both null when the
+  // row is not currently leased.
+  leaseOwner     String?
+  leaseExpiresAt DateTime?
+  // Fencing token: a fresh value minted on every lease acquisition, so a worker
+  // whose lease already expired and was reassigned can prove — before writing —
+  // that it is no longer the current owner, even if its own process is merely
+  // slow rather than dead (the classic distributed-lease fencing problem).
+  leaseToken     String?
+
+  // Earliest time a RETRYABLE row may be claimed again; null while PENDING (no
+  // backoff yet applied) or once terminal.
+  nextAttemptAt DateTime?
+  // The most recent processing failure's message, for operator visibility;
+  // null until a processing attempt has failed at least once.
+  lastError     String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([provider, deliveryId])
+  @@index([status, nextAttemptAt])
+  @@index([shopOrMerchantId, createdAt(sort: Desc)])
+}
+
+// Singleton topology lease for the background worker. Every app process may
+// stand by for this row, but only its current fenced owner starts worker loops.
+// PostgreSQL's clock decides expiry; the retained row keeps fencingToken
+// monotonic across graceful releases and failover.
+model WorkerLeaderLease {
+  id             String   @id @default("webhook-worker")
+  ownerId        String
+  fencingToken   BigInt   @default(0)
+  leaseExpiresAt DateTime
+  heartbeatAt    DateTime
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([leaseExpiresAt])
+}
+
+// Lifecycle of one SyncJob row (to-do.md P2-8.1). DELIBERATELY the same
+// vocabulary as WebhookInboxStatus: both queues are drained by the SAME
+// lease/fencing primitives (app/.server/durable-queue.ts), so a shared state
+// machine is what lets the job queue reuse that code instead of copying it.
+//  PENDING     — durably enqueued, not yet claimed by the worker.
+//  PROCESSING  — currently leased (leaseOwner/leaseToken/leaseExpiresAt set).
+//  RETRYABLE   — an attempt failed retryably; nextAttemptAt gates re-claim.
+//  COMPLETED   — finished successfully; terminal.
+//  DEAD_LETTER — exhausted attempts, or hit a non-retryable failure (including
+//                a reviewed-context drift that invalidates the merchant's
+//                consent); terminal.
+enum SyncJobStatus {
+  PENDING
+  PROCESSING
+  RETRYABLE
+  COMPLETED
+  DEAD_LETTER
+}
+
+// The kinds of long work that must not run inside an HTTP request (to-do.md
+// P2-8). An enum rather than a free string because the worker dispatches on it
+// and a type with no registered handler in this build is a deployment
+// mismatch, not routine input.
+//  RECONCILE_INVENTORY — the merchant-confirmed baseline/reconcile pass
+//                        (P2-8.2), moved out of the confirm-sync request.
+//  CATALOG_REBUILD     — a full catalog snapshot rebuild (P2-8.3), moved out
+//                        of cold page loads.
+//  ROTATE_SQUARE_TOKENS — re-encrypt every stored Square token under the current
+//                        encryption key (P3-14.2). A resumable operator job, not
+//                        merchant-consent gated; it rewrites only local
+//                        ciphertext (dual-read old key, single-write new key) and
+//                        verifies each row's plaintext is unchanged.
+//  ANALYTICS_INGEST    — pull recent sales from the connected providers into
+//                        AnalyticsSalesLine. Read-only against both providers
+//                        and local-write only, so not consent gated; watermark
+//                        + per-order replace make a resumed run idempotent.
+enum SyncJobType {
+  RECONCILE_INVENTORY
+  CATALOG_REBUILD
+  ROTATE_SQUARE_TOKENS
+  ANALYTICS_INGEST
+}
+
+// Durable background job (to-do.md P2-8.1). The general model behind "move
+// execution into durable jobs without weakening the consent model": the work a
+// merchant confirmed is PERSISTED first and executed later by the worker, so a
+// restart mid-run resumes instead of losing the run (and instead of a request
+// timing out halfway through a partially-applied reconcile).
+//
+// Same persist-before-external-effect shape as ProviderOperation (P1-1.1),
+// PendingSquareExport, and WebhookInbox (P1-2.1); the lease/fencing columns are
+// deliberately identical to WebhookInbox's so both queues are claimed by the
+// SAME primitives (app/.server/durable-queue.ts).
+//
+// CONSENT: the reviewed* columns freeze what the merchant actually reviewed and
+// confirmed (authority + the mapped location pair) at enqueue time, and the
+// source-snapshot columns freeze WHICH provider state the reviewed diff was
+// computed against. The worker re-checks both before executing: a job whose
+// shop has since changed authority/locations, or whose Square connection is a
+// newer generation, is dead-lettered rather than applied — a confirmation is
+// only valid for the regime it was given under (the same rule that nulls
+// ShopSettings.baselineConfirmedAt when either setter runs).
+model SyncJob {
+  id   String      @id @default(cuid())
+  type SyncJobType
+  shop String
+
+  // Caller-supplied dedupe identity, unique per shop: a double-submitted
+  // confirm, or a retried enqueue whose response was lost, lands on the SAME
+  // job row instead of queuing the work twice.
+  idempotencyKey String
+
+  // --- Reviewed consent snapshot (frozen at enqueue) -------------------
+  // "SQUARE" | "SHOPIFY" — the authority the merchant reviewed the diff under.
+  // Nullable because not every job type is consent-gated (a catalog rebuild
+  // only rewrites the local cache).
+  reviewedAuthority          String?
+  reviewedSquareLocationId   String?
+  reviewedShopifyLocationGid String?
+  // When the merchant reviewed/confirmed the diff this job executes.
+  reviewedAt                 DateTime?
+
+  // --- Source snapshot identity / generations (frozen at enqueue) ------
+  // SquareConnection.connectedAt — the connection GENERATION the reviewed diff
+  // was computed against. A reconnect (or a re-authorization as a different
+  // merchant) mints a new generation, and a job queued under the old one must
+  // never be applied to the new connection's newer truth.
+  squareConnectionGeneration DateTime?
+  // SquareConnection.catalogSyncedAt at enqueue: Square's own `latest_time` for
+  // the catalog snapshot the diff was read from.
+  catalogSnapshotAt          DateTime?
+  // Free-form provider snapshot/cursor identity for job types that have one
+  // (e.g. a Shopify bulk-operation id for a catalog rebuild). Null otherwise.
+  sourceSnapshotId           String?
+
+  status   SyncJobStatus @default(PENDING)
+  attempts Int           @default(0)
+
+  // --- Lease / fencing (identical shape to WebhookInbox) ---------------
+  leaseOwner     String?
+  leaseExpiresAt DateTime?
+  // Fencing token: minted fresh on every claim, so a worker whose lease expired
+  // and was stolen cannot clobber the new owner's outcome or progress — every
+  // write is guarded on (leaseOwner, leaseToken, PROCESSING).
+  leaseToken     String?
+  // Earliest time a RETRYABLE job may be claimed again.
+  nextAttemptAt  DateTime?
+
+  // --- Progress (read by the UI) ---------------------------------------
+  progressTotal   Int     @default(0)
+  progressDone    Int     @default(0)
+  // Resume anchor written by the handler as it advances (e.g. the last link id
+  // or page cursor applied), so a re-claim after a crash continues instead of
+  // restarting the sweep.
+  progressCursor  String?
+  progressMessage String?
+
+  lastError String?
+
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  // When the CURRENT attempt was claimed (re-stamped on every claim), so the UI
+  // can show "running since" rather than "queued since".
+  startedAt  DateTime?
+  finishedAt DateTime?
+
+  linkResults SyncJobLinkResult[]
+
+  @@unique([shop, idempotencyKey])
+  @@index([status, nextAttemptAt])
+  @@index([shop, createdAt(sort: Desc)])
+  @@index([shop, type, status])
+}
+
+// Per-link outcome of one SyncJob (to-do.md P2-8.1). A child table rather than a
+// JSON column on the job: a reconcile spans every linked variant, so a blob
+// would be rewritten in full on every progress tick, and — more importantly —
+// (jobId, variantLinkId) being UNIQUE is what makes a resumed job skip the links
+// an earlier attempt already applied instead of re-applying them.
+model SyncJobLinkResult {
+  id    String  @id @default(cuid())
+  jobId String
+  job   SyncJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  // Denormalized from the job so every read of this table can be scoped by the
+  // authenticated session.shop directly, without a join.
+  shop          String
+  variantLinkId String
+
+  // applied | in_sync | skipped | unsupported_fractional | error — the same
+  // vocabulary planReconcilePreview produces, plus the terminal per-link
+  // failure. A string (like ProviderOperation.status) so later job types can add
+  // outcomes without a migration.
+  outcome String
+  fromQty Int?
+  toQty   Int?
+  error   String?
+  // Which job attempt produced this row, for tracing a resumed run.
+  attempt Int     @default(1)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([jobId, variantLinkId])
+  @@index([jobId, outcome])
+  @@index([shop, variantLinkId])
+}
+
+// Durable last-known Shopify variant sweep for a shop (to-do.md P2-8.3). The
+// Catalog/Home comparison needs a whole-store variant sweep, which used to be
+// crawled from Shopify INSIDE a cold page request (up to SWEEP_MAX_PAGES paged
+// Admin API calls) whenever the in-memory sweep cache was empty — e.g. right
+// after a deploy. That both blocked the request for the length of a multi-page
+// crawl and spent the interactive process's Admin API budget that webhook
+// ingestion and inventory sync depend on.
+//
+// This row persists the last successful sweep so a cold request serves it
+// immediately (with explicit stale/syncing metadata) while a durable
+// CATALOG_REBUILD SyncJob refreshes it on the worker. Persist-before-serve, the
+// same shape as the Sidekick read model — except this snapshot is LOSSLESS
+// (every variant, including SKU-less ones, with the exact fields the comparison
+// reads) because the comparison's product counts would be wrong if SKU-less
+// variants were dropped the way the Sidekick SKU index drops them.
+model ShopifyCatalogSnapshot {
+  shop String @id
+
+  // Serialized VariantSweep.variants: an array of SweepVariantRow objects. All
+  // JSON-safe scalars (numbers/strings/nulls; timestamps are already epoch-ms
+  // numbers on the row), so the whole sweep round-trips through one JSON column.
+  variants     Json
+  shopCurrency String?
+  // Whether the sweep hit the SWEEP_MAX_PAGES cap — the same `partial` flag the
+  // in-memory sweep and the Compare page carry, so a snapshot never presents a
+  // truncated store as complete.
+  partial      Boolean  @default(false)
+  // When the sweep this snapshot was materialized from was taken. Both the
+  // freshness metadata shown to the merchant and the write-side monotonic guard
+  // (a slower older rebuild must never overwrite a newer snapshot) key off this.
+  snapshotAt   DateTime
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Rolled-up daily aggregate of detailed operational rows past the retention
+// window (to-do.md P3-13.1). Detailed SyncEvent / RefreshLog / SyncJob rows are
+// pruned after RETENTION_WINDOW_DAYS, but their success/error/latency SHAPE is
+// preserved here FIRST: the rollup upsert and the detail delete happen in ONE
+// transaction, so a crash mid-prune either keeps the detail (re-rolled next
+// pass) or has already folded it in exactly once. That is what makes the sweep
+// idempotent — a batch only ever `increment`s the aggregate by rows it also
+// deletes in the same transaction, so a re-run never double-counts. One row per
+// (shop, day, source). WEBHOOK_INBOX and PROVIDER_OPERATION rows may exist from
+// when those tables were pruned; they no longer are (their unique keys are
+// durable anti-replay and outbound-idempotency state, so only uninstall teardown
+// deletes them), and no new rows accrue under those sources. Square-keyed
+// WebhookInbox history rolled up under the merchant id (its shopOrMerchantId),
+// the same identity that table stores. Merchant-derived counts only — never a
+// payload, token, or body.
+model SyncRetentionDay {
+  shop   String
+  // UTC calendar date YYYY-MM-DD — a string so lexicographic order is
+  // chronological, matching CatalogCountsDay.
+  day    String
+  // Which detail table this bucket rolled up. SYNC_EVENT | REFRESH_LOG |
+  // SYNC_JOB are written today; WEBHOOK_INBOX | PROVIDER_OPERATION appear only
+  // in historical rows, from before those tables stopped being pruned.
+  source String
+
+  totalCount   Int @default(0)
+  successCount Int @default(0)
+  errorCount   Int @default(0)
+  otherCount   Int @default(0)
+
+  // Latency is only meaningful for sources with a start/finish pair (RefreshLog
+  // and SyncJob today; ProviderOperation and WebhookInbox in historical rows);
+  // sum + count give a re-derivable average. BigInt sum so a busy day's
+  // milliseconds cannot overflow Int.
+  latencySumMs BigInt @default(0)
+  latencyCount Int    @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@id([shop, day, source])
+  @@index([shop, day])
+}
+
+// Singleton schedule for the durable retention sweep (to-do.md P3-13.1). Same
+// durable-timer shape as ReconciliationSchedule, but ONE global row rather than
+// one per shop: the sweep rolls up + prunes across every shop in bounded
+// batches, so it needs a single next-due time, not a per-shop one. The worker's
+// independent supervised loop (startWebhookInboxWorker) drains it — never a
+// load-bearing setInterval, so a restart resumes from the persisted runAfter
+// instead of losing the timer. Claiming advances runAfter under a guarded
+// compare-and-set BEFORE the sweep, so two overlapping drains can never
+// double-run a due tick. The last-run columns are the observable result of the
+// most recent sweep. NOT shop-scoped, so an uninstall leaves it untouched.
+model RetentionSchedule {
+  id String @id @default("singleton")
+
+  runAfter DateTime @default(now())
+
+  lastRunAt    DateTime?
+  lastStatus   String?
+  lastRolledUp Int?
+  lastDeleted  Int?
+  lastError    String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([runAfter])
+}
+
+// ---------------------------------------------------------------------------
+// Analytics: sales fact rows + the type↔category bridge that reads them.
+// ---------------------------------------------------------------------------
+
+// One row per order sales event — a sale or a return — from either provider,
+// mirrored locally so the Analytics page reads Postgres and never a provider
+// API. Money is SIGNED integer cents (returns negative), so any window total
+// is a plain SUM with refunds netting out of the day the provider booked them.
+//
+// `day` is the calendar date in the SHOP'S reporting timezone, precomputed at
+// write time — a string so lexicographic order is chronological (the
+// CatalogCountsDay / SyncRetentionDay convention) and so range reads are
+// index-friendly string comparisons with no session-timezone dependence.
+//
+// Identity: (shop, source, orderId, lineId). `lineId` is the provider's own
+// per-event uid. Shopify uses a sales-agreement sale id. Square uses a line
+// item, return line item, or service charge uid. Re-ingesting upserts rows.
+// Incremental sync replaces whole orders by
+// (shop, source, orderId) inside one transaction.
+//
+// The grouping columns are denormalized per source at write time:
+// SHOPIFY rows carry `shopifyProductType`, SQUARE rows carry
+// `squareCategoryId`/`categoryName` — AnalyticsCategoryLink joins the two
+// worlds at read time, so relinking types never rewrites fact rows.
+model AnalyticsSalesLine {
+  id     String @id @default(cuid())
+  shop   String
+  // "SHOPIFY" | "SQUARE" — same convention as SidekickSkuEntry.source.
+  source String
+
+  orderId       String
+  lineId        String
+  // "sale" | "return" — informational; the money columns already carry sign.
+  kind          String
+  // Provider sales component. Shopify uses SaleLineType values. Square uses
+  // "PRODUCT" or "SERVICE_CHARGE".
+  lineType      String @default("PRODUCT")
+  // Writer version. Old releases use the database default. The current
+  // release writes the current version after it collects all sales parts.
+  ledgerVersion Int    @default(1)
+
+  // Calendar date in the shop's reporting zone, YYYY-MM-DD.
+  day        String
+  // The instant the provider booked the event (Shopify happenedAt / Square
+  // closed_at) — what `day` was derived from.
+  happenedAt DateTime
+
+  quantity      Int
+  grossCents    Int
+  discountCents Int
+  netCents      Int
+  taxCents      Int
+  currency      String
+
+  // Cross-source product identity for later top-N breakdowns: the normalized
+  // SKU when the line has one, else a provider-prefixed catalog id.
+  productKey String?
+  name       String?
+
+  // SHOPIFY rows: the product's free-text Type at ingest time.
+  shopifyProductType String?
+  // SQUARE rows: the item's category at ingest time.
+  squareCategoryId   String?
+  categoryName       String?
+  // SQUARE rows: the order's location at ingest time (Shopify rows stay
+  // null — the online store is one bucket). Names resolve at read time
+  // from SquareLocation.
+  squareLocationId   String?
+
+  createdAt DateTime @default(now())
+
+  @@unique([shop, source, orderId, lineId])
+  @@index([shop, day])
+  @@index([shop, source, day])
+  @@index([shop, squareCategoryId, day])
+  @@index([shop, shopifyProductType, day])
+}
+
+// The merchant-drawn bridge between Shopify's free-text product Type and a
+// Square category, edited on the Analytics page. A Type points at ONE Square
+// category (the primary key enforces it); many Types may point at the same
+// category — that is how a merchant merges e.g. "Teaware" and "Accessories"
+// into one reporting group. Links reference the type by VALUE and the category
+// by Square id, so a renamed Shopify type simply drops out of the mapped set
+// (visible as unmapped) rather than silently mislabeling history.
+// GDPR tombstones for customers/redact: order-id spellings whose ledger rows
+// must STAY gone. The analytics ingest re-reads a rolling window and replaces
+// pages wholesale, so a webhook-time delete alone can be resurrected by a pass
+// already in flight or a later order update; redaction therefore records the
+// ids here FIRST, and the ingest sweeps the table after every Shopify pass.
+// The ordering proof lives in app/.server/analytics/customer-redaction.ts.
+// Wiped with the rest of the shop's rows at teardown: after shop/redact,
+// Shopify itself is the redacted source of truth for any future reinstall.
+model AnalyticsRedactedOrder {
+  shop       String
+  orderId    String
+  redactedAt DateTime @default(now())
+
+  @@id([shop, orderId])
+}
+
+// Durable customers/data_request case. Shopify requires the request to be
+// completed within 30 days; a log line cannot carry that obligation across
+// restarts or prove that an operator finished it. This row deliberately stores
+// only the shop, Shopify's request identity, the requested order resource ids,
+// and Quadru's order-line count summary — never the payload's customer object,
+// email address, or other buyer identity.
+//
+// The webhook creates OPEN before it computes the summary, then stamps
+// summaryGeneratedAt after the count query. That ordering leaves an
+// operator-visible case even if summary generation fails and Shopify retries.
+enum ComplianceDataRequestStatus {
+  OPEN
+  FULFILLED
+}
+
+model ComplianceDataRequest {
+  id String @id @default(cuid())
+
+  shop               String
+  shopifyRequestId   String
+  requestedOrderIds  Json
+  disclosureSummary  Json      @default("[]")
+  summaryGeneratedAt DateTime?
+
+  status      ComplianceDataRequestStatus @default(OPEN)
+  receivedAt  DateTime
+  dueAt       DateTime
+  completedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([shop, shopifyRequestId])
+  @@index([status, dueAt])
+  @@index([shop, receivedAt(sort: Desc)])
+}
+
+model AnalyticsCategoryLink {
+  shop               String
+  shopifyProductType String
+  squareCategoryId   String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@id([shop, shopifyProductType])
+  @@index([shop, squareCategoryId])
+}
+
+// Per-(shop, source) ingest bookkeeping. `watermark` is the newest provider
+// update instant that is FULLY ingested — the next incremental window starts
+// just behind it (overlap re-reads absorb provider clock skew, and the
+// per-order replace makes the re-read idempotent). `backfilledAt` records the
+// initial capped backfill. `historyStartDay` records the available boundary.
+// A later history expansion can move that boundary earlier.
+model AnalyticsSourceState {
+  shop   String
+  // "SHOPIFY" | "SQUARE"
+  source String
+
+  watermark       DateTime?
+  backfilledAt    DateTime?
+  // Report-local day (YYYY-MM-DD) where this source's series starts.
+  // A history expansion can move this day earlier. The page shows a notice
+  // when a selected range starts before this day.
+  historyStartDay String?
+  lastSyncedAt    DateTime?
+  lastError       String?
+  // A value below the current writer version requires a full source recrawl.
+  // Old releases do not write this field, so they cannot clear the marker.
+  ledgerVersion   Int       @default(1)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@id([shop, source])
+}
+
+// One durable audit row per gift-card balance transfer: a Shopify web gift
+// card debited to zero and a physical Square card activated with the same
+// amount. The row is the recovery anchor — every outbound write it causes is
+// keyed in ProviderOperation as gct:{id}:{step}, so a crash mid-transfer
+// resumes from provider truth instead of re-sending. status is a String like
+// ProviderOperation.status so V2 states need no migration.
+model GiftCardTransfer {
+  id String @id @default(cuid())
+
+  shop      String
+  // SHOPIFY_TO_SQUARE today; the reverse direction is V2 and additive.
+  direction String @default("SHOPIFY_TO_SQUARE")
+  // PENDING | DEBITED | COMPLETED | FAILED | ROLLED_BACK | NEEDS_ATTENTION
+  status    String
+
+  // Minted when the confirm step renders; the unique key below makes a
+  // double-submit return the existing transfer instead of minting a second.
+  clientToken  String
+  // Frozen at creation: the exact amount debited and (on rollback) credited.
+  amountMinor  Int
+  currencyCode String
+
+  shopifyGiftCardId          String
+  // Never the full code; the Admin API only exposes the mask and suffix.
+  shopifyMaskedCode          String
+  shopifyLastCharacters      String
+  shopifyDebitTransactionId  String?
+  shopifyCreditTransactionId String?
+
+  // The full GAN, encrypted at rest with the Square token cipher
+  // (app/.server/square/crypto.ts) — resume needs it to re-read the card.
+  squareGanEncrypted   String?
+  // Stable keyed HMAC used only for collision prevention. The migration makes
+  // it unique per shop while a transfer is non-terminal.
+  squareGanFingerprint String?
+  squareGanLast4       String?
+  squareGiftCardId     String?
+  squareActivityId     String?
+
+  // Expiring ownership claim for EXECUTE, RESUME, or ROLLBACK. Provider reads
+  // and writes begin only after one action atomically owns this claim.
+  operationAction    String?
+  operationClaimId   String?
+  operationClaimedAt DateTime?
+
+  initiatedBy String?
+  error       String?
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  completedAt DateTime?
+
+  @@unique([shop, clientToken])
+  @@index([shop, createdAt(sort: Desc)])
+  @@index([shop, status])
+  @@index([shop, squareGanFingerprint])
+}

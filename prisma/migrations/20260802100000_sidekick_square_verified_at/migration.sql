@@ -1,0 +1,33 @@
+-- Split Sidekick's Square freshness clock in two: a DATA clock and a
+-- VERIFICATION clock.
+--
+-- SidekickReadState.squareDataAt is stamped from
+-- SquareConnection.catalogSyncedAt, which is Square's own `latest_time`: the
+-- timestamp of the newest catalog CHANGE, not of the last successful sync. The
+-- read path measured Square staleness from it, so a shop whose Square catalog
+-- simply had not been EDITED for half an hour reported "Square: stale" to
+-- Sidekick and went on reporting it forever. Verified on the owner's own store,
+-- which sat at "stale since July 20" while daily deltas and a same-day full
+-- refresh all succeeded: none of them can move a timestamp that only a merchant
+-- editing their catalog moves.
+--
+-- squareVerifiedAt records the other half: when a refresh last CONFIRMED the
+-- index against Square. It is the Square twin of shopifySweptAt, which the
+-- Shopify half has always measured freshness from, and it is written only by a
+-- rebuild whose caller confirmed the WHOLE catalog against Square (the full
+-- pull, or a delta window Square answered in full). A reprojection of the local
+-- cache and a single-item refresh both leave it alone, because neither proves
+-- anything about the rest of the catalog; disconnecting clears it alongside
+-- squareDataAt.
+--
+-- Nullable with no backfill, and that is deliberate. There is no honest value
+-- to backfill: nothing recorded when any past refresh confirmed the index, and
+-- squareDataAt is precisely the timestamp that does NOT answer it. The read
+-- path falls back to squareDataAt when this is null, so every existing row keeps
+-- behaving exactly as it does today and self-heals on the shop's next refresh.
+--
+-- Additive per prisma/migrations/README.md: the previous release neither reads
+-- nor writes this column, and a rollback past it leaves the column unused.
+
+-- AlterTable
+ALTER TABLE "SidekickReadState" ADD COLUMN     "squareVerifiedAt" TIMESTAMP(3);

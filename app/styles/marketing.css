@@ -1,0 +1,562 @@
+/* Public marketing pages (/, /privacy, /terms). These render on the apex
+   domain and share no styling with the embedded admin app, which gets its
+   look from Polaris.
+
+   The page is deliberately monochrome: white paper, near-black ink, gray
+   hairlines, one neutral grotesque. The single hue is a muted Shopify green,
+   and it appears only on the glyphs that mark Shopify rows in the board —
+   colour is spent where it carries meaning and nowhere else. */
+
+:root {
+  --ink: #17191b;
+  --ink-soft: #5f666b;
+  --bg: #ffffff;
+  --wash: #f6f7f7;
+  --line: #e7e9ea;
+  --line-soft: #f0f1f2;
+
+  --shopify-green: #3e7452;
+
+  --body: "Inter", ui-sans-serif, system-ui, sans-serif;
+
+  --gutter: clamp(1.25rem, 5vw, 4rem);
+  --measure: 34rem;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body.marketing {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--body);
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+.marketing :focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+/* Sections that are also .wrap must use padding-block, never the padding
+   shorthand, or they reset this horizontal gutter. */
+.wrap {
+  max-width: 68rem;
+  margin: 0 auto;
+  padding-inline: var(--gutter);
+}
+
+/* ---- Masthead: a floating glass pill ---------------------------------- */
+
+.masthead {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  justify-content: center;
+  padding-block: 1rem;
+  padding-inline: var(--gutter);
+}
+
+/* Wordmark left, links centred, action right — the links stay optically
+   centred because the two flanking groups are given equal basis. The pill
+   is translucent and blurs whatever scrolls beneath it. */
+.pill {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  width: 100%;
+  max-width: 62rem;
+  background: rgba(255, 255, 255, 0.6);
+  border: 1px solid rgba(23, 25, 27, 0.08);
+  border-radius: 999px;
+  padding: 0.45rem 0.45rem 0.45rem 1.15rem;
+  -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  backdrop-filter: blur(16px) saturate(1.5);
+  box-shadow:
+    0 1px 2px rgba(23, 25, 27, 0.04),
+    0 8px 24px rgba(23, 25, 27, 0.05);
+}
+
+/* Without the blur, scrolled text stays legible through the glass — turn the
+   pill nearly opaque instead. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .pill {
+    background: rgba(255, 255, 255, 0.95);
+  }
+}
+
+.pill > .wordmark,
+.pill > .pill-action {
+  flex: 1 1 0;
+  white-space: nowrap;
+}
+
+.pill > .pill-action {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 600;
+  font-size: 1.0625rem;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+/* The mark: a square with one corner eased, tilted a hair off true. */
+.mark {
+  width: 0.8rem;
+  height: 0.8rem;
+  background: var(--ink);
+  border-radius: 2px 4px 2px 3px;
+  transform: rotate(-3deg);
+}
+
+.pill nav {
+  display: flex;
+  justify-content: center;
+  gap: clamp(0.5rem, 1.6vw, 1.25rem);
+  font-size: 0.9375rem;
+}
+
+.pill nav a {
+  color: var(--ink-soft);
+  text-decoration: none;
+  padding: 0.35rem 0.6rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.pill nav a:hover {
+  color: var(--ink);
+  background: rgba(23, 25, 27, 0.06);
+}
+
+.pill-action a {
+  display: inline-flex;
+  align-items: center;
+  background: var(--ink);
+  border-radius: 999px;
+  padding: 0.55rem 1.05rem;
+  font-size: 0.9375rem;
+  font-weight: 550;
+  color: #fff;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color 140ms ease;
+}
+
+.pill-action a:hover {
+  background: #000;
+}
+
+/* ---- Hero ------------------------------------------------------------ */
+
+/* Copy first, then the board — the product drawn in monochrome is the only
+   picture on the page. */
+.hero {
+  text-align: center;
+  padding-top: clamp(2.5rem, 7vw, 5rem);
+}
+
+.hero h1 {
+  font-optical-sizing: auto;
+  font-weight: 650;
+  font-size: clamp(2.1rem, 5.4vw, 3.6rem);
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  margin: 0 auto;
+  max-width: 17ch;
+  text-wrap: balance;
+}
+
+.hero-copy > p {
+  margin: 1.25rem auto 0;
+  max-width: 28rem;
+  color: var(--ink-soft);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  margin-top: 2.25rem;
+}
+
+.cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  background: var(--ink);
+  color: #fff;
+  font-weight: 550;
+  font-size: 1rem;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  padding: 0.8rem 1.4rem;
+  border-radius: 999px;
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+.cta:hover {
+  background: #000;
+  transform: translateY(-1px);
+}
+
+.aside {
+  font-size: 0.8125rem;
+  color: var(--ink-soft);
+  background: var(--wash);
+  padding: 0.3rem 0.8rem;
+  border-radius: 999px;
+}
+
+/* ---- The board: both catalogs, one table ------------------------------ */
+
+/* Anchor targets clear the sticky pill rather than sliding under it. */
+.board-figure {
+  margin: clamp(2.75rem, 7vw, 4.5rem) auto 0;
+  padding-bottom: clamp(3rem, 7vw, 5rem);
+  scroll-margin-top: 5rem;
+}
+
+.board {
+  max-width: 48rem;
+  margin: 0 auto;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  box-shadow:
+    0 1px 2px rgba(23, 25, 27, 0.04),
+    0 24px 48px -24px rgba(23, 25, 27, 0.12);
+  overflow: hidden;
+  text-align: left;
+}
+
+.board-figure figcaption {
+  margin-top: 1.1rem;
+  text-align: center;
+  font-size: 0.875rem;
+  color: var(--ink-soft);
+}
+
+.gutter-head,
+.gutter-row {
+  display: grid;
+  grid-template-columns: 1fr 1px 1fr;
+  gap: 0 clamp(0.75rem, 2.5vw, 2rem);
+  align-items: center;
+  padding-inline: clamp(0.9rem, 2.5vw, 1.5rem);
+}
+
+.gutter-head {
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+  background: var(--wash);
+  padding-block: 0.7rem;
+}
+
+.gutter-head span:last-child {
+  text-align: right;
+}
+
+.spine {
+  background: var(--line);
+  align-self: stretch;
+}
+
+.gutter-row {
+  border-top: 1px solid var(--line-soft);
+}
+
+.cell {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  min-height: 3.1rem;
+  font-size: 0.875rem;
+  /* Grid items refuse to shrink below their content by default, which clips
+     the right column on phone widths instead of letting names ellipsize. */
+  min-width: 0;
+}
+
+.cell.right {
+  flex-direction: row-reverse;
+  text-align: right;
+}
+
+.cell.empty {
+  /* Fainter than --ink-soft but still ≥4.5:1 on white (WCAG AA). */
+  color: #6b7177;
+}
+
+.cell .name {
+  flex: 1;
+  /* flex-basis 0 still floors at content width without this; the ellipsis
+     below only engages once the item may actually shrink. */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cell .qty {
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Presence is drawn, not coloured in: a filled glyph is an item, a dashed one
+   is its absence. Square rows keep ink; Shopify rows carry the page's only
+   hue. */
+.glyph {
+  display: block;
+  width: 0.7rem;
+  height: 0.7rem;
+  flex: none;
+  border-radius: 1px 3px 1px 2px;
+}
+
+.glyph.square {
+  background: var(--ink);
+}
+
+.glyph.shopify {
+  background: var(--shopify-green);
+}
+
+.glyph.absent {
+  border: 1px dashed #c6cacd;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .gutter-row {
+    opacity: 0;
+    animation: settle 620ms cubic-bezier(0.2, 0.7, 0.2, 1) forwards;
+    animation-delay: var(--delay, 0ms);
+  }
+
+  .gutter-row .glyph {
+    transform: rotate(-8deg);
+    animation: true-up 620ms cubic-bezier(0.2, 0.7, 0.2, 1) forwards;
+    animation-delay: var(--delay, 0ms);
+  }
+}
+
+@keyframes settle {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes true-up {
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+/* ---- FAQ --------------------------------------------------------------- */
+
+.faq {
+  border-top: 1px solid var(--line);
+  scroll-margin-top: 4rem;
+}
+
+.faq-inner {
+  padding-block: clamp(2.5rem, 6vw, 4.5rem);
+}
+
+.faq h2 {
+  text-align: center;
+  font-weight: 650;
+  font-size: clamp(1.4rem, 2.6vw, 1.75rem);
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+
+.faq-grid {
+  margin-top: clamp(1.75rem, 4vw, 2.75rem);
+  display: grid;
+  gap: clamp(1.75rem, 4vw, 2.75rem) clamp(2rem, 5vw, 4rem);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.qa h3 {
+  font-weight: 600;
+  font-size: 1.0625rem;
+  letter-spacing: -0.01em;
+  margin: 0 0 0.5rem;
+}
+
+.qa p {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 0.9375rem;
+}
+
+.qa a {
+  color: var(--ink);
+  text-underline-offset: 0.18em;
+  text-decoration-color: #b9bec1;
+}
+
+.qa a:hover {
+  text-decoration-color: var(--ink);
+}
+
+/* ---- Prose (privacy, terms) ------------------------------------------ */
+
+.prose {
+  max-width: var(--measure);
+  padding-block: clamp(2rem, 5vw, 3.5rem) 4rem;
+}
+
+.eyebrow {
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+  margin: 0 0 1rem;
+}
+
+.prose h1 {
+  font-weight: 650;
+  font-size: clamp(1.85rem, 4.5vw, 2.75rem);
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  margin: 0 0 2rem;
+}
+
+.prose h2 {
+  font-weight: 600;
+  font-size: 1.1875rem;
+  margin: 2.5rem 0 0.75rem;
+}
+
+.prose p,
+.prose li {
+  color: #3a4045;
+}
+
+.prose ul {
+  padding-left: 1.1rem;
+}
+
+.prose li {
+  margin-bottom: 0.5rem;
+}
+
+.prose code {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 0.85em;
+  background: var(--wash);
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+}
+
+.prose a {
+  color: var(--ink);
+  text-underline-offset: 0.18em;
+  text-decoration-color: #b9bec1;
+}
+
+.prose a:hover {
+  text-decoration-color: var(--ink);
+}
+
+/* ---- Footer ---------------------------------------------------------- */
+
+.colophon {
+  border-top: 1px solid var(--line);
+  padding-block: 2rem 3rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 2rem;
+  justify-content: space-between;
+  font-size: 0.875rem;
+  color: var(--ink-soft);
+}
+
+.colophon nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.5rem;
+}
+
+.colophon a {
+  color: var(--ink-soft);
+  text-decoration: none;
+}
+
+.colophon a:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+/* ---- Narrow ---------------------------------------------------------- */
+
+/* The two columns survive to the smallest screen: collapsing them to one
+   would stack each matched item above a copy of itself and throw away the
+   comparison the section exists to make. Drop the counts instead. */
+@media (max-width: 40rem) {
+  .gutter-head,
+  .gutter-row {
+    gap: 0 0.7rem;
+  }
+
+  .gutter-head {
+    font-size: 0.5625rem;
+    letter-spacing: 0.06em;
+  }
+
+  .cell {
+    gap: 0.45rem;
+    min-height: 2.75rem;
+    font-size: 0.75rem;
+  }
+
+  .cell .qty {
+    display: none;
+  }
+
+  .faq-grid {
+    grid-template-columns: 1fr;
+  }
+
+  /* Four links plus an action overflow the pill long before this width. The
+     footer carries the same links, so drop them here rather than wrap. */
+  .pill {
+    padding-left: 0.9rem;
+    justify-content: space-between;
+  }
+
+  .pill nav {
+    display: none;
+  }
+
+  .pill > .wordmark,
+  .pill > .pill-action {
+    flex: 0 0 auto;
+  }
+}

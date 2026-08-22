@@ -1,0 +1,35 @@
+/* The one-line ellipsis clamp only makes sense in s-table's table variant,
+   where unbounded nowrap content would widen its column past the container.
+   On phones the table renders as a stacked list with the full row width, so
+   text wraps normally instead — a long SKU or name shows in full rather than
+   getting cut. 490px is Polaris's sm breakpoint. */
+@media (min-width: 490px) {
+  .truncated-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: var(--truncated-name-max);
+  }
+}
+
+/* The wrap variant keeps the same width bound but shows the full text,
+   wrapping inside it — for product names, where an ellipsis hides what the
+   merchant needs to read. overflow-wrap covers pathological unbroken
+   strings so they can't bleed into the next column. */
+@media (min-width: 490px) {
+  .truncated-name--wrap {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+
+  /* The reserve variant holds the width bound as a floor too, so a cell
+     measures the same whatever it holds — s-table has no column sizing, so
+     content that changes width (SKU rollups swapping for real SKUs when a
+     variant group expands) would otherwise reflow the whole table. Like
+     the clamp, phone-list rows keep their natural width. */
+  .truncated-name--reserve {
+    min-inline-size: var(--truncated-name-max);
+  }
+}

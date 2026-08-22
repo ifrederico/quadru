@@ -1,0 +1,29 @@
+[Unit]
+Description=Quadru Shopify app
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=quadru
+# The symlink, not the checkout. systemd resolves this at exec time, so the
+# deploy's `ln -sfn` + `mv -Tf` followed by a restart is what moves the release.
+WorkingDirectory=/opt/quadruapp/current
+EnvironmentFile=/opt/quadruapp/.env
+# The release identity, written by the deploy from the artifact's own
+# RELEASE.json. NON-optional on purpose (no leading "-"): if this file is
+# missing the unit must refuse to start, loudly, rather than boot a process that
+# answers /readyz with sha:null — which is indistinguishable from the old
+# in-place deploy and would make the workflow's --require-sha gate a lie.
+EnvironmentFile=/opt/quadruapp/release.env
+ExecStart=/usr/bin/npm run start
+Restart=always
+RestartSec=3
+# Load-bearing, not incidental: the catalog sweep limits in
+# app/.server/catalog-limits.ts are derived from this ceiling.
+MemoryMax=512M
+# One stable name in the journal for the log shipper to filter on.
+SyslogIdentifier=quadruapp
+
+[Install]
+WantedBy=multi-user.target

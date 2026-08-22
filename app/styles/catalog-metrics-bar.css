@@ -1,0 +1,14 @@
+/* The native admin drops its analytics bar entirely on phones (the Orders
+   index shows no metrics row in the mobile admin), so ours does the same.
+   490px is Polaris's sm breakpoint — below it we're on a phone, not just a
+   narrow desktop window. The wrapper carries the bar's bottom gap, so hiding
+   it leaves no stray spacing behind. */
+@media (max-width: 489.98px) {
+  .catalog-metrics-bar {
+    display: none;
+  }
+}
+
+/* The popover option-row (checkmark) styles live inline in
+   CatalogMetricsBar.tsx (POPOVER_OPTION_STYLES): route-imported CSS files
+   can fail to apply in the embedded-admin dev session. */

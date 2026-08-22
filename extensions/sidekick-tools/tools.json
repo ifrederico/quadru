@@ -1,0 +1,596 @@
+[
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "catalog_overview",
+    "description": "Returns Quadru's latest persisted Shopify-versus-Square catalog counts. Use for sync status, review totals, or products present on only one platform. It never performs a live catalog crawl; report stale or insufficient_data status and its as-of time accurately.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "stale",
+            "insufficient_data",
+            "unavailable",
+            "temporarily_unavailable"
+          ],
+          "description": "Whether the persisted catalog snapshot is ready and fresh, or unavailable when this shop cannot access Quadru's Sidekick tools"
+        },
+        "reason": {
+          "type": "string",
+          "enum": ["access_unavailable"],
+          "description": "Present when this shop cannot access Quadru's Sidekick tools"
+        },
+        "error": {
+          "type": "string"
+        },
+        "warning": {
+          "type": "string"
+        },
+        "as_of": {
+          "type": "string"
+        },
+        "counts": {
+          "type": "object",
+          "properties": {
+            "all": {
+              "type": "integer"
+            },
+            "synced": {
+              "type": "integer"
+            },
+            "needs_review": {
+              "type": "integer"
+            },
+            "shopify_only": {
+              "type": "integer"
+            },
+            "square_only": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "all",
+            "synced",
+            "needs_review",
+            "shopify_only",
+            "square_only"
+          ]
+        },
+        "freshness": {
+          "type": "object",
+          "properties": {
+            "checked_at": {
+              "type": "string"
+            },
+            "shopify": {
+              "type": "object",
+              "properties": {
+                "connected": {
+                  "type": "boolean"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "as_of": {
+                  "type": "string"
+                }
+              },
+              "required": ["connected", "complete", "fresh"]
+            },
+            "square": {
+              "type": "object",
+              "properties": {
+                "connected": {
+                  "type": "boolean"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "as_of": {
+                  "type": "string"
+                },
+                "verified_at": {
+                  "type": "string",
+                  "description": "When a refresh last confirmed this index against Square. as_of dates the Square data itself, which only moves when the catalog is edited."
+                }
+              },
+              "required": ["connected", "complete", "fresh"]
+            }
+          },
+          "required": ["checked_at", "shopify", "square"]
+        }
+      },
+      "required": ["status"]
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "lookup_sku",
+    "description": "Looks up an exact SKU, case-insensitively, in Quadru's persisted Shopify and Square catalog index. Use for a merchant-supplied SKU or when changing a recommended candidate. Treat not_found_as_of as an as-of check, never a reservation; disclose stale or incomplete status.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sku": {
+          "type": "string",
+          "description": "Exact SKU to look up"
+        }
+      },
+      "required": ["sku"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "stale",
+            "insufficient_data",
+            "unavailable",
+            "temporarily_unavailable"
+          ],
+          "description": "Whether the persisted catalog snapshot is ready and fresh, or unavailable when this shop cannot access Quadru's Sidekick tools"
+        },
+        "reason": {
+          "type": "string",
+          "enum": ["access_unavailable"],
+          "description": "Present when this shop cannot access Quadru's Sidekick tools"
+        },
+        "error": {
+          "type": "string"
+        },
+        "found": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["matched", "shopify_only", "square_only", "duplicate"]
+              },
+              "source": {
+                "type": "string",
+                "enum": ["shopify", "square"]
+              },
+              "sku": {
+                "type": "string"
+              },
+              "product": {
+                "type": "string"
+              },
+              "variant": {
+                "type": "string"
+              },
+              "product_status": {
+                "type": "string"
+              },
+              "inventory": {
+                "type": "number"
+              },
+              "price_cents": {
+                "type": "integer"
+              },
+              "currency": {
+                "type": "string"
+              }
+            },
+            "required": ["status", "source", "sku"]
+          }
+        },
+        "availability": {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "enum": ["found", "not_found_as_of", "not_found_in_snapshot"]
+            },
+            "checked_at": {
+              "type": "string"
+            },
+            "shopify": {
+              "type": "object",
+              "properties": {
+                "connected": {
+                  "type": "boolean"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "as_of": {
+                  "type": "string"
+                }
+              },
+              "required": ["connected", "complete", "fresh"]
+            },
+            "square": {
+              "type": "object",
+              "properties": {
+                "connected": {
+                  "type": "boolean"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "as_of": {
+                  "type": "string"
+                },
+                "verified_at": {
+                  "type": "string",
+                  "description": "When a refresh last confirmed this index against Square. as_of dates the Square data itself, which only moves when the catalog is edited."
+                }
+              },
+              "required": ["connected", "complete", "fresh"]
+            }
+          },
+          "required": ["result", "checked_at", "shopify", "square"]
+        }
+      },
+      "required": ["status"]
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "get_sku_recommendation",
+    "description": "Returns a deterministic read-only SKU candidate, its catalog-derived rule and evidence, and an as-of collision check from Quadru's persisted Shopify and Square index. It does not call an external model, create, or reserve a SKU. Use lookup_sku only for merchant-supplied or modified candidates.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "productName": {
+          "type": "string",
+          "description": "New product name"
+        },
+        "productType": {
+          "type": "string",
+          "description": "Optional Shopify product type or Square category"
+        },
+        "variantName": {
+          "type": "string",
+          "description": "Optional variant descriptor such as size or color"
+        }
+      },
+      "required": ["productName"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "stale",
+            "insufficient_data",
+            "ambiguous_scope",
+            "unavailable",
+            "temporarily_unavailable"
+          ],
+          "description": "Whether the persisted catalog snapshot is ready and fresh, ambiguous_scope when the product's SKU family could not be proven, or unavailable when this shop cannot access Quadru's Sidekick tools"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "ambiguous_scope",
+            "tied_scope_labels",
+            "unsupported_variant",
+            "no_supported_pattern",
+            "namespace_exhausted",
+            "access_unavailable"
+          ],
+          "description": "Present only when no SKU was recommended: which thing Quadru could not prove, or access_unavailable when this shop cannot access Quadru's Sidekick tools. tied_scope_labels means several of the store's own categories fit the product type equally well and carry different products; the warning names them"
+        },
+        "error": {
+          "type": "string"
+        },
+        "warning": {
+          "type": "string"
+        },
+        "catalog_rows_considered": {
+          "type": "integer"
+        },
+        "distinct_skus_considered": {
+          "type": "integer"
+        },
+        "sample_limit": {
+          "type": "integer"
+        },
+        "sample_truncated": {
+          "type": "boolean"
+        },
+        "sample_scope": {
+          "type": "string",
+          "enum": ["category", "catalog"],
+          "description": "Which population catalog_rows_considered counted: the product's own category when Quadru could prove one, otherwise the whole catalog"
+        },
+        "store_categories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The store's own category labels, present only when Quadru could match the product to no category. List them to the merchant and ask which one this product belongs to"
+        },
+        "store_categories_truncated": {
+          "type": "boolean",
+          "description": "Whether store_categories holds only part of the store's category labels. Tell the merchant the list is partial and let them name a category that is not on it"
+        },
+        "recommendation": {
+          "type": "object",
+          "properties": {
+            "sku": {
+              "type": "string"
+            },
+            "convention": {
+              "type": "string"
+            },
+            "alternates": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "confidence": {
+              "type": "string",
+              "enum": ["high", "medium", "low"]
+            },
+            "assignment_ready": {
+              "type": "boolean",
+              "description": "Whether the inferred suffix is supported for assignment without merchant confirmation"
+            },
+            "rule": {
+              "type": "object",
+              "properties": {
+                "format": {
+                  "type": "string",
+                  "enum": ["numeric_family", "trailing_sequence"]
+                },
+                "supportCount": {
+                  "type": "integer"
+                },
+                "supportingRows": {
+                  "type": "integer"
+                },
+                "skuWidth": {
+                  "type": "integer"
+                },
+                "familyWidth": {
+                  "type": "integer"
+                },
+                "variantWidth": {
+                  "type": "integer"
+                },
+                "variantSuffix": {
+                  "type": "string"
+                },
+                "variantBasis": {
+                  "type": "string",
+                  "enum": ["exact_catalog_match", "catalog_default"]
+                },
+                "familySupport": {
+                  "type": "integer"
+                },
+                "familyStep": {
+                  "type": "string"
+                },
+                "sequencePrefix": {
+                  "type": "string"
+                },
+                "anchorFamilies": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "format",
+                "supportCount",
+                "supportingRows",
+                "skuWidth",
+                "variantBasis"
+              ]
+            }
+          },
+          "required": [
+            "sku",
+            "convention",
+            "alternates",
+            "confidence",
+            "assignment_ready",
+            "rule"
+          ]
+        },
+        "availability": {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "enum": ["not_found_as_of", "not_found_in_snapshot"]
+            },
+            "reservation": {
+              "type": "boolean"
+            },
+            "checked_at": {
+              "type": "string"
+            },
+            "shopify": {
+              "type": "object",
+              "properties": {
+                "connected": {
+                  "type": "boolean"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "as_of": {
+                  "type": "string"
+                }
+              },
+              "required": ["connected", "complete", "fresh"]
+            },
+            "square": {
+              "type": "object",
+              "properties": {
+                "connected": {
+                  "type": "boolean"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "as_of": {
+                  "type": "string"
+                },
+                "verified_at": {
+                  "type": "string",
+                  "description": "When a refresh last confirmed this index against Square. as_of dates the Square data itself, which only moves when the catalog is edited."
+                }
+              },
+              "required": ["connected", "complete", "fresh"]
+            }
+          },
+          "required": [
+            "result",
+            "reservation",
+            "checked_at",
+            "shopify",
+            "square"
+          ]
+        },
+        "freshness": {
+          "type": "object",
+          "properties": {
+            "checked_at": {
+              "type": "string"
+            },
+            "shopify": {
+              "type": "object",
+              "properties": {
+                "connected": {
+                  "type": "boolean"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "as_of": {
+                  "type": "string"
+                }
+              },
+              "required": ["connected", "complete", "fresh"]
+            },
+            "square": {
+              "type": "object",
+              "properties": {
+                "connected": {
+                  "type": "boolean"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "as_of": {
+                  "type": "string"
+                },
+                "verified_at": {
+                  "type": "string",
+                  "description": "When a refresh last confirmed this index against Square. as_of dates the Square data itself, which only moves when the catalog is edited."
+                }
+              },
+              "required": ["connected", "complete", "fresh"]
+            }
+          },
+          "required": ["checked_at", "shopify", "square"]
+        },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "total_skus": {
+              "type": "integer"
+            },
+            "category_examples": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "category_prefix": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "type": "string"
+                },
+                "matching": {
+                  "type": "integer"
+                },
+                "total": {
+                  "type": "integer"
+                }
+              }
+            },
+            "category_highest_code": {
+              "type": "string"
+            },
+            "similar_name_examples": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "neighboring_code_examples": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "other_examples": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "total_skus",
+            "category_examples",
+            "similar_name_examples",
+            "neighboring_code_examples",
+            "other_examples"
+          ]
+        }
+      },
+      "required": ["status"]
+    }
+  }
+]
