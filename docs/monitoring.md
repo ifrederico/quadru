@@ -123,8 +123,8 @@ every **30 s** from **US + EU**, and alert only after **2 consecutive** failures
 
 | id | URL | Alerts on | Severity | What it distinguishes |
 |---|---|---|---|---|
-| **M1** | `https://app.quadruapp.com/readyz` | status ≠ 2xx | **PAGE** | The app itself: database unreachable, schema not the one this build expects, worker loops stale. |
-| **M2** | `https://app.quadruapp.com/livez` | status ≠ 2xx | **PAGE** | The process, Caddy, or Cloudflare. |
+| **M1** | `https://your-app.example.com/readyz` | status ≠ 2xx | **PAGE** | The app itself: database unreachable, schema not the one this build expects, worker loops stale. |
+| **M2** | `https://your-app.example.com/livez` | status ≠ 2xx | **PAGE** | The process, Caddy, or Cloudflare. |
 
 M1 and M2 together are diagnostic: M1 red with M2 green is a dependency of the
 app; both red is the process or the edge in front of it.

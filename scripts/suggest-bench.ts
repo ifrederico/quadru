@@ -5,7 +5,7 @@
  * reach into the app iframe, so this is how the flow is exercised end to
  * end from the CLI.
  *
- * Usage:  SHOPIFY_APP_URL=https://dev.quadruapp.com:3001 npx tsx scripts/suggest-bench.ts <name> [variant] [category]
+ * Usage:  SHOPIFY_APP_URL=https://dev.your-app.example.com:3001 npx tsx scripts/suggest-bench.ts <name> [variant] [category]
  */
 
 import "dotenv/config";

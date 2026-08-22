@@ -12,6 +12,8 @@
 
 [App Store Requirement 1.1.8]: https://shopify.dev/docs/apps/launch/app-requirements-checklist
 
+Project page: **<https://quadruapp.vercel.app>**
+
 Quadru connects a Shopify merchant's Square Item Library to their Shopify admin.
 Compare both catalogs side by side, import Square items into Shopify as draft
 products, export Shopify products to Square, and declare rules for what belongs

@@ -45,6 +45,6 @@ shopify app dev \
   --skip-dependencies-installation \
   --graphiql-port=3457 \
   --localhost-port=3001 \
-  --tunnel-url=https://dev.quadruapp.com:3001 || status=$?
+  --tunnel-url=https://dev.your-app.example.com:3001 || status=$?
 
 exit "$status"

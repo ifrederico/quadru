@@ -70,7 +70,7 @@ pnpm dev
 The dev script reads the tunnel token from
 `~/.config/cloudflared/quadruapp-dev.token`, pins Shopify CLI to local port 3001,
 and uses
-`https://dev.quadruapp.com:3001` as the custom tunnel URL. The Cloudflare
+`https://dev.your-app.example.com:3001` as the custom tunnel URL. The Cloudflare
 published hostname must therefore forward to `http://localhost:3001`.
 
 The production config has `automatically_update_urls_on_dev = false` as a

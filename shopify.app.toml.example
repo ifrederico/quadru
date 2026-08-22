@@ -4,7 +4,7 @@
 client_id = "REPLACE_WITH_YOUR_CLIENT_ID"
 name = "Quadru"
 handle = "quadru"
-application_url = "https://quadruapp.com"
+application_url = "https://your-app.example.com"
 embedded = true
 
 [sidekick]
@@ -31,7 +31,7 @@ automatically_update_urls_on_dev = false
 scopes = "read_products,write_products,read_inventory,write_inventory,read_locations,read_orders,read_all_orders,read_gift_cards,write_gift_cards,write_gift_card_transactions"
 
 [auth]
-redirect_urls = ["https://quadruapp.com/auth/callback"]
+redirect_urls = ["https://your-app.example.com/auth/callback"]
 
 [webhooks]
 api_version = "2026-07"
